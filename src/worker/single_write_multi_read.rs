@@ -45,8 +45,7 @@ impl<T: Clone> SingleWriteMultiRead<T> {
         Self { tx, rx }
     }
 
-    /// Write the value. Only the first call is meaningful;
-    /// subsequent calls overwrite silently.
+    /// Write the value. Only the first call succeeds; subsequent calls fail.
     pub(crate) fn write(&self, item: T) -> Result<(), SingleWriteMultiReadError> {
         let mut already_written = false;
         self.tx.send_modify(|v| {
@@ -60,6 +59,22 @@ impl<T: Clone> SingleWriteMultiRead<T> {
             return Err(SingleWriteMultiReadError::AlreadyWritten);
         }
         Ok(())
+    }
+
+    /// Seals the slot with `item` if `predicate` accepts its current value, preventing further writes.
+    /// Returns `true` on replacement, or `false` if empty or the predicate rejects the value.
+    /// The displaced value is dropped after releasing the slot's locks.
+    pub(crate) fn seal_with_value_if(&self, predicate: impl FnOnce(&T) -> bool, item: T) -> bool {
+        let mut previous = None;
+        let sealed = self.tx.send_if_modified(|value| {
+            if !value.as_ref().is_some_and(predicate) {
+                return false;
+            }
+            previous = value.replace(item);
+            true
+        });
+        drop(previous);
+        sealed
     }
 
     /// Reads the current value, if any, not waiting for it to be set by a writer.
@@ -97,6 +112,20 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(1);
     const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn seal_only_releases_the_matching_value() {
+        let slot = SingleWriteMultiRead::new();
+        let old = Arc::new(1);
+        let current = Arc::new(2);
+        slot.write(current.clone()).unwrap();
+
+        assert!(!slot.seal_with_value_if(|value| Arc::ptr_eq(value, &old), old.clone()));
+        assert_eq!(Arc::strong_count(&current), 2);
+        assert!(slot.seal_with_value_if(|value| Arc::ptr_eq(value, &current), old));
+        assert_eq!(Arc::strong_count(&current), 1);
+        assert!(slot.write(current).is_err());
+    }
 
     #[tokio::test]
     async fn write_before_read() {
