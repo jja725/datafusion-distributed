@@ -1,3 +1,4 @@
+use crate::common::on_drop_stream;
 use crate::distributed_planner::ProducerHead;
 use crate::passthrough_headers::get_passthrough_headers;
 use crate::stage::RemoteStage;
@@ -41,13 +42,23 @@ pub struct LocalWorkerContext {
 ///   happens to be the same one issuing the request.
 /// - Lazy inits connections to a remote worker on first call to [WorkerConnectionPool::execute].
 pub(crate) struct WorkerConnectionPool {
-    lazy_stream_groups: Vec<OnceLock<SharedBoxFuture<StreamGroup>>>,
+    lazy_stream_groups: Vec<OnceLock<StreamGroup>>,
     pub(crate) metrics: ExecutionPlanMetricsSet,
 }
 
-/// A list of consumable RecordBatch streams, each one wrapped by `Mutex<Option<_>>` for
-/// exactly-once consumption semantics.
-type StreamGroup = Arc<Vec<Mutex<Option<BoxStream<'static, Result<RecordBatch>>>>>>;
+/// Slots exist before asynchronous connection setup, so dropping a consumer can cancel
+/// its receiver both before and after the worker returns the partition streams.
+struct StreamGroup {
+    slots: Vec<Arc<Mutex<StreamSlot>>>,
+    ready: SharedBoxFuture<()>,
+}
+
+#[derive(Default)]
+struct StreamSlot {
+    stream: Option<BoxStream<'static, Result<RecordBatch>>>,
+    claimed: bool,
+    closed: bool,
+}
 /// Just some boilerplate for a shared future.
 type SharedBoxFuture<T> = Shared<BoxFuture<'static, Result<T, Arc<DataFusionError>>>>;
 
@@ -110,7 +121,12 @@ impl WorkerConnectionPool {
             );
         };
 
-        let streams_shared_future = worker_connection.get_or_init(|| {
+        let group = worker_connection.get_or_init(|| {
+            let slots: Vec<_> = target_partitions
+                .clone()
+                .map(|_| Arc::new(Mutex::new(StreamSlot::default())))
+                .collect();
+            let task_slots = slots.clone();
             let metrics = self.metrics.clone();
             let ctx = Arc::clone(ctx);
 
@@ -130,14 +146,25 @@ impl WorkerConnectionPool {
                 let mut client = ch_resolver.get_worker_client_for_url(&target_url).await?;
                 let headers = get_passthrough_headers(ctx.session_config());
                 let streams = client.execute_task(headers, request, metrics, &ctx).await?;
-                Ok(streams)
+                if streams.len() != task_slots.len() {
+                    return internal_err!(
+                        "Worker returned {} streams for {} partitions",
+                        streams.len(),
+                        task_slots.len()
+                    );
+                }
+                for (slot, stream) in task_slots.iter().zip(streams) {
+                    let mut slot = slot.lock().unwrap();
+                    if !slot.closed {
+                        slot.stream = Some(stream);
+                    }
+                }
+                Ok(())
             });
 
-            async move {
+            let ready = async move {
                 match streams_task.await {
-                    Ok(Ok(v)) => Ok(Arc::new(
-                        v.into_iter().map(|v| Mutex::new(Some(v))).collect(),
-                    )),
+                    Ok(Ok(())) => Ok(()),
                     Ok(Err(e)) => Err(Arc::new(e)),
                     Err(e) => Err(Arc::new(internal_datafusion_err!(
                         "JoinError instantiating streams {e}"
@@ -145,20 +172,35 @@ impl WorkerConnectionPool {
                 }
             }
             .boxed()
-            .shared()
+            .shared();
+            StreamGroup { slots, ready }
         });
 
-        let streams_future = streams_shared_future.clone();
-        Ok(async move {
-            let streams = streams_future.await.map_err(DataFusionError::Shared)?;
-            let Some(slot) = streams.get(target_partition - target_partitions.start) else {
-                return internal_err!(
-                    "WorkerConnections has no stream for partition {target_partition}. Was it already consumed?"
-                );
-            };
-            slot.lock().unwrap().take().ok_or_else(|| {
+        let slot = target_partition
+            .checked_sub(target_partitions.start)
+            .and_then(|index| group.slots.get(index))
+            .ok_or_else(|| {
                 internal_datafusion_err!(
-                    "WorkerConnections stream for partition {target_partition} was already consumed"
+                    "WorkerConnections has no stream for partition {target_partition}"
+                )
+            })?;
+        {
+            let mut slot = slot.lock().unwrap();
+            if slot.claimed {
+                return internal_err!(
+                    "WorkerConnections stream for partition {target_partition} was already claimed"
+                );
+            }
+            slot.claimed = true;
+        }
+        let slot = Arc::clone(slot);
+        let drop_slot = Arc::clone(&slot);
+        let ready = group.ready.clone();
+        let stream = async move {
+            ready.await.map_err(DataFusionError::Shared)?;
+            slot.lock().unwrap().stream.take().ok_or_else(|| {
+                internal_datafusion_err!(
+                    "WorkerConnections has no stream for partition {target_partition}"
                 )
             })
         }
@@ -166,6 +208,15 @@ impl WorkerConnectionPool {
         .inspect_ok(move |batch| {
             output_bytes.add(logical_record_batch_size(batch));
             output_rows.add(batch.num_rows());
+        });
+        // Install cleanup eagerly, so it also runs if the stream is never polled.
+        Ok(on_drop_stream(stream, move || {
+            let stream = {
+                let mut slot = drop_slot.lock().unwrap();
+                slot.closed = true;
+                slot.stream.take()
+            };
+            drop(stream);
         })
         .boxed())
     }
