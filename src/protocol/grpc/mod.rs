@@ -11,6 +11,7 @@ mod worker_service;
 pub(crate) use channel_resolver::DEFAULT_CHANNEL_RESOLVER_PER_RUNTIME;
 
 pub use channel_resolver::{BoxCloneSyncChannel, DefaultChannelResolver};
+pub use generated::worker::worker_service_client::WorkerServiceClient;
 pub use observability::{
     GetClusterWorkersRequest, GetClusterWorkersResponse, GetTaskProgressRequest,
     GetTaskProgressResponse, ObservabilityService, ObservabilityServiceClient,
