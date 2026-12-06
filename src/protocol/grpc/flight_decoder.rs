@@ -6,7 +6,6 @@
 //! encoded queue and decoded backing have separate reservations: retaining a
 //! result must not prevent the multiplexed reader from making progress.
 
-use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -19,14 +18,16 @@ use datafusion::arrow::array::{ArrayData, ArrayRef, make_array};
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, HashMap, HashSet, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 
 use super::errors::map_flight_to_datafusion_error;
 
 pub(super) struct FlightDecoder {
     schema: Option<SchemaRef>,
-    dictionaries: HashMap<i64, ArrayRef>,
+    // Arrow IPC's dictionary readers require this exact standard-library type.
+    #[allow(clippy::disallowed_types)]
+    dictionaries: std::collections::HashMap<i64, ArrayRef>,
     pool: Arc<dyn MemoryPool>,
 }
 
@@ -34,7 +35,7 @@ impl FlightDecoder {
     pub(super) fn new(pool: Arc<dyn MemoryPool>) -> Self {
         Self {
             schema: None,
-            dictionaries: HashMap::new(),
+            dictionaries: Default::default(),
             pool,
         }
     }
@@ -198,15 +199,14 @@ fn decode_allowance(batch: &arrow_ipc::RecordBatch<'_>, body: &[u8]) -> Result<u
         }
         total = add(total, 512)?;
     }
-    if let Some(compression) = batch.compression() {
-        if compression.method() != arrow_ipc::BodyCompressionMethod::BUFFER
+    if let Some(compression) = batch.compression()
+        && (compression.method() != arrow_ipc::BodyCompressionMethod::BUFFER
             || !matches!(
                 compression.codec(),
                 CompressionType::LZ4_FRAME | CompressionType::ZSTD
-            )
-        {
-            return Err(invalid("unsupported body compression"));
-        }
+            ))
+    {
+        return Err(invalid("unsupported body compression"));
     }
     for buffer in buffers {
         let bytes = ipc_buffer(buffer, body)?;

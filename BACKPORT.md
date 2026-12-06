@@ -69,3 +69,24 @@ releases memory while the execution plan remains alive.
 These regressions are functional validation, not a throughput or separate-node
 benchmark. Use a compatible upstream release only after verifying that it
 includes the required fixes and preserves the resolved dependency graph.
+
+Sender admission uses the producing task's memory pool for encoded Flight
+messages. Exhaustion waits only while earlier queued or yielded messages can
+release space; a message that still cannot fit fails with the typed resource
+error. Charges remain attached to the message's byte buffers through clones and
+slices, and dropping the consumer stops producers waiting for that backing.
+Admission and final release share a short lock to avoid missing the last release.
+
+The sender changes no dependency versions, features or edges. Its reservation
+covers the encoded message size after encoding, not the encoder's working
+allocations, unused buffer capacity or Tonic/HTTP2 output storage.
+`worker_lifecycle/flight_send.rs` verifies query and node budget refusal over TCP,
+resource cleanup and a subsequent small task. Both cases and the helper's
+oversized-message and surviving-slice regressions fail against the original
+sender at `8b11b660d947cf0026ea03ae0b666954229fa841`.
+
+Standalone Clippy also checks this repository's collection rules. Decoder
+tracking sets/maps use DataFusion's collection types; only the dictionary map
+required by Arrow IPC retains its standard-library type. The empty-input
+sampler explicitly drops its reporter after setting EOS, preserving its
+existing drop-based notification while avoiding an unused-assignment warning.
