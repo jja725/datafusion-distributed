@@ -1,6 +1,7 @@
 use super::channel_resolver::BoxCloneSyncChannel;
 use super::errors::{
-    map_flight_to_datafusion_error, map_status_to_datafusion_error,
+    datafusion_error_to_tonic_status, map_flight_to_datafusion_error,
+    map_status_to_datafusion_error,
 };
 use super::generated::worker as pb;
 use super::metrics_proto::metrics_set_proto_to_df;
@@ -231,9 +232,19 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 };
 
                 let size = flight_data.encoded_len();
-                memory_reservation.grow(size);
                 msg_count.add(1);
                 bytes_transferred.add_bytes(size);
+                // Abandoned receivers need no allocation. Refuse a live receiver's
+                // message if either its query or node memory pool is exhausted.
+                if o_tx.is_closed() {
+                    continue;
+                }
+                if let Err(error) = memory_reservation.try_grow(size) {
+                    if o_tx.is_closed() {
+                        continue;
+                    }
+                    return fanout(&per_partition_tx, datafusion_error_to_tonic_status(error));
+                }
 
                 // Update memory related metrics.
                 let curr_mem = memory_reservation.size();
