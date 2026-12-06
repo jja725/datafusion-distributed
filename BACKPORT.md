@@ -90,3 +90,16 @@ tracking sets/maps use DataFusion's collection types; only the dictionary map
 required by Arrow IPC retains its standard-library type. The empty-input
 sampler explicitly drops its reporter after setting EOS, preserving its
 existing drop-based notification while avoiding an unused-assignment warning.
+
+Flight encoding applies Arrow's approximate chunk sizing lazily, supplying one
+zero-copy slice at a time. This allows downstream backpressure between slices
+without queuing all encoded chunks of an input batch. Dictionary/view garbage
+collection, row order, compression and the independent transport cap retain
+their existing behavior. The input batch remains alive while its slices are
+being consumed.
+
+The first-chunk regression validates all 1,048,576 sequential Int64 values through
+EOF and counts allocation requests during the first data poll with a 64 KiB
+chunk target. It excludes input construction and other threads. This check is
+not a peak-RSS measurement or a complete bound on dictionary compaction, IPC or
+compression workspace, unused capacity or transport allocations.

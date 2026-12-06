@@ -370,16 +370,40 @@ fn build_flight_data_stream(
         // Note that we do garbage collection of unused dictionary values above, so we are not sending
         // unused dictionary values over the wire.
         .with_dictionary_handling(DictionaryHandling::Resend)
-        // Respect the embedder's chunk target. Arrow may exceed it for an
-        // indivisible row or dictionary; tonic's message cap is independent.
-        .with_max_flight_data_size(max_message_size)
+        // Split the input lazily below. Arrow's encoder otherwise queues
+        // every encoded chunk of an input batch before yielding the first.
+        .with_max_flight_data_size(usize::MAX)
         .build(
             stream
                 // Apply garbage collection of dictionary and view arrays before sending over the network
                 .and_then(|rb| std::future::ready(garbage_collect_arrays(rb)))
+                .flat_map(move |batch| chunk_batch_for_flight(batch, max_message_size))
                 .map_err(|err| FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(err)))),
         );
     Ok(stream)
+}
+
+/// Apply Arrow's approximate chunk sizing without collecting the slices or
+/// encoding them all at once. One row or dictionary may still exceed the target;
+/// tonic's independent message cap must then refuse that message explicitly.
+fn chunk_batch_for_flight(
+    batch: Result<RecordBatch, DataFusionError>,
+    target: usize,
+) -> BoxStream<'static, Result<RecordBatch, DataFusionError>> {
+    match batch {
+        Ok(batch) => {
+            let size = batch.columns().iter().fold(0_usize, |size, array| {
+                size.saturating_add(array.get_buffer_memory_size())
+            });
+            let chunks = size.div_ceil(target).max(1);
+            let rows = (batch.num_rows() / chunks).max(1);
+            let slices = (0..batch.num_rows())
+                .step_by(rows)
+                .map(move |start| Ok(batch.slice(start, rows.min(batch.num_rows() - start))));
+            futures::stream::iter(slices).boxed()
+        }
+        Err(error) => futures::stream::once(std::future::ready(Err(error))).boxed(),
+    }
 }
 
 /// Garbage collects values sub-arrays.
@@ -415,3 +439,7 @@ fn garbage_collect_arrays(
         &RecordBatchOptions::new().with_row_count(Some(row_count)),
     )?)
 }
+
+#[cfg(test)]
+#[path = "flight_encoder_tests.rs"]
+mod tests;
