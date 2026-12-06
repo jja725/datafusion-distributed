@@ -1,4 +1,4 @@
-# DFD 3.0.0 receive transport backports
+# DFD 3.0.0 transport compatibility fixes
 
 This branch keeps the DataFusion 54 / Arrow 58 dependency baseline at
 `518f25b3ec54324c404ab7483366ca49c1b596d4` (DFD 3.0.0). It is a compatibility
@@ -20,6 +20,12 @@ The changes are:
   the stream with the original typed DataFusion resource error. Abandoned
   receivers are skipped.
 
+- Honor the existing `Worker::with_max_message_size` setting in the Flight
+  encoder. The previous encoder unconditionally selected `usize::MAX`, so
+  splittable batches could fail a finite transport cap. The default remains
+  unlimited. This setting is an approximate chunk target; indivisible rows and
+  dictionaries are still subject to the separate transport limits.
+
 No task wire fields, plan codecs, dependency versions or default connection
 budget change. Reservations cover encoded messages in receive queues, ending
 when a message is decoded or discarded. They do not account for decoded Arrow
@@ -36,6 +42,11 @@ both portions of #778. Run the integration against this exact revision:
 ```sh
 cargo test -p lance-context-query --test worker_lifecycle
 ```
+
+`worker_lifecycle/flight_chunks.rs` also checks complete ordered rows with
+uncompressed, LZ4 and Zstd output under a 4 KiB chunk target / 8 KiB server cap,
+plus explicit indivisible-value failure and subsequent worker reuse. The three
+chunking cases fail against parent `95b2e41f11b8223501064c79483d4701310be911`.
 
 These regressions are functional validation, not a throughput or separate-node
 benchmark. Use a compatible upstream release only after verifying that it

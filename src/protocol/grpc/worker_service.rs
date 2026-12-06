@@ -143,18 +143,22 @@ impl pb::worker_service_server::WorkerService for Worker {
         };
         let mut flight_streams = Vec::with_capacity(arrow_streams.len());
         for (partition, arrow_stream) in partition_range.zip(arrow_streams) {
-            let flight_stream =
-                build_flight_data_stream(arrow_stream, compression)?.map(move |msg| {
-                    // For each FlightData produced by this stream, mark it with the appropriate
-                    // partition. This stream will be merged with several others from other partitions,
-                    // so marking it with the original partition allows it to be deconstructed into
-                    // the original per-partition streams in later steps.
-                    let flight_data = pb::FlightAppMetadata {
-                        partition: partition as u64,
-                        created_timestamp_unix_nanos: now_ns::<u64>(),
-                    };
-                    msg.map(|v| v.with_app_metadata(flight_data.encode_to_vec()))
-                });
+            let flight_stream = build_flight_data_stream(
+                arrow_stream,
+                compression,
+                self.max_message_size.unwrap_or(usize::MAX),
+            )?
+            .map(move |msg| {
+                // For each FlightData produced by this stream, mark it with the appropriate
+                // partition. This stream will be merged with several others from other partitions,
+                // so marking it with the original partition allows it to be deconstructed into
+                // the original per-partition streams in later steps.
+                let flight_data = pb::FlightAppMetadata {
+                    partition: partition as u64,
+                    created_timestamp_unix_nanos: now_ns::<u64>(),
+                };
+                msg.map(|v| v.with_app_metadata(flight_data.encode_to_vec()))
+            });
 
             flight_streams.push(flight_stream);
         }
@@ -348,6 +352,7 @@ fn missing(field: &'static str) -> impl FnOnce() -> Status {
 fn build_flight_data_stream(
     stream: SendableRecordBatchStream,
     compression_type: Option<CompressionType>,
+    max_message_size: usize,
 ) -> datafusion::common::Result<FlightDataEncoder, Status> {
     let stream = FlightDataEncoderBuilder::new()
         .with_options(
@@ -365,15 +370,9 @@ fn build_flight_data_stream(
         // Note that we do garbage collection of unused dictionary values above, so we are not sending
         // unused dictionary values over the wire.
         .with_dictionary_handling(DictionaryHandling::Resend)
-        // Set max flight data size to unlimited.
-        // This requires servers and clients to also be configured to handle unlimited sizes.
-        // Using unlimited sizes avoids splitting RecordBatches into multiple FlightData messages,
-        // which could add significant overhead for large RecordBatches.
-        // The only reason to split them really is if the client/server are configured with a message size limit,
-        // which mainly makes sense in a public network scenario where you want to avoid DoS attacks.
-        // Since all of our Arrow Flight communication happens within trusted data plane networks,
-        // we can safely use unlimited sizes here.
-        .with_max_flight_data_size(usize::MAX)
+        // Respect the embedder's chunk target. Arrow may exceed it for an
+        // indivisible row or dictionary; tonic's message cap is independent.
+        .with_max_flight_data_size(max_message_size)
         .build(
             stream
                 // Apply garbage collection of dictionary and view arrays before sending over the network

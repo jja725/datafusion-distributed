@@ -57,7 +57,7 @@ impl Worker {
         self
     }
 
-    /// Set the maximum message size for FlightData chunks.
+    /// Set the approximate target size for FlightData chunks.
     ///
     /// Defaults to `usize::MAX` to minimize chunking overhead for internal communication.
     /// See [`FlightDataEncoderBuilder::with_max_flight_data_size`] for details.
@@ -65,6 +65,8 @@ impl Worker {
     /// If you change this to a lower value, ensure you configure the server's
     /// max_encoding_message_size and max_decoding_message_size to at least 2x this value
     /// to allow for overhead. For most use cases, the default of `usize::MAX` is appropriate.
+    /// An indivisible row or dictionary can exceed the target and is still subject
+    /// to the separately configured transport message limits.
     ///
     /// [`FlightDataEncoderBuilder::with_max_flight_data_size`]: https://arrow.apache.org/rust/arrow_flight/encode/struct.FlightDataEncoderBuilder.html#structfield.max_flight_data_size
     pub fn with_max_message_size(mut self, size: usize) -> Self {
