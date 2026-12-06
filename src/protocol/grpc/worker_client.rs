@@ -1,8 +1,6 @@
 use super::channel_resolver::BoxCloneSyncChannel;
-use super::errors::{
-    datafusion_error_to_tonic_status, map_flight_to_datafusion_error,
-    map_status_to_datafusion_error,
-};
+use super::errors::{datafusion_error_to_tonic_status, map_status_to_datafusion_error};
+use super::flight_decoder::FlightDecoder;
 use super::generated::worker as pb;
 use super::metrics_proto::metrics_set_proto_to_df;
 use crate::common::{on_drop_stream, serialize_uuid};
@@ -15,8 +13,6 @@ use crate::{
     WorkerChannel, WorkerToCoordinatorMsg,
 };
 use arrow_flight::FlightData;
-use arrow_flight::decode::FlightRecordBatchStream;
-use arrow_flight::error::FlightError;
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::instant::Instant;
@@ -80,8 +76,9 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         let d_cfg = DistributedConfig::from_session_config(ctx.session_config())?;
         let buffer_budget_bytes = d_cfg.worker_connection_buffer_budget_bytes;
 
-        // We are retaining record batches in memory until they are consumed, so we need to account
-        // for them in the memory pool.
+        // This reservation controls queued encoded messages. Decoded backing has
+        // its own fallible admission and stays charged through Arrow clones and
+        // slices, independently of this queue's progress/backpressure gate.
         let memory_reservation =
             Arc::new(MemoryConsumer::new("WorkerConnection").register(ctx.memory_pool()));
 
@@ -283,13 +280,25 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
             }
             .flatten_stream();
 
-            let stream = stream.map_err(|err| FlightError::Tonic(Box::new(err)));
-            let stream = stream.map_ok(move |(data, _reservation)| {
-                let _ = &task; // <- keep the task that polls data from the network alive.
-                data
-            });
-            let stream = FlightRecordBatchStream::new_from_flight_data(stream);
-            let stream = stream.map_err(map_flight_to_datafusion_error);
+            let decoder = FlightDecoder::new(Arc::clone(ctx.memory_pool()));
+            let stream = futures::stream::try_unfold(
+                (stream.boxed(), decoder, task),
+                |(mut stream, mut decoder, task)| async move {
+                    while let Some(message) = stream.next().await {
+                        let (data, reservation) =
+                            message.map_err(map_status_to_datafusion_error)?;
+                        let batch = decoder.decode(data)?;
+                        // Decoding holds the queue charge until all reads of the
+                        // encoded payload finish. Returned buffers own a separate
+                        // charge, so retaining results cannot block the queue gate.
+                        drop(reservation);
+                        if let Some(batch) = batch {
+                            return Ok(Some((batch, (stream, decoder, task))));
+                        }
+                    }
+                    Ok(None)
+                },
+            );
             let stream = stream.with_elapsed_compute(elapsed_compute_clone.clone());
 
             // When the stream is dropped, cancel the background task to ensure prompt cleanup.

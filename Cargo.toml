@@ -53,6 +53,7 @@ tonic-prost = "0.14.2"
 arrow-flight = { version = "58", optional = true }
 arrow-select = { version = "58", optional = true }
 arrow-ipc = { version = "58", features = ["zstd"], optional = true }
+lz4_flex = { version = "0.13", default-features = false, features = ["std", "frame"], optional = true }
 tonic = { version = "0.14.1", features = ["transport"], optional = true }
 tower = { version = "0.5.2", optional = true }
 
@@ -75,6 +76,7 @@ grpc = [
     "arrow-flight",
     "arrow-select",
     "arrow-ipc",
+    "dep:lz4_flex",
     "tonic",
     "tower"
 ]

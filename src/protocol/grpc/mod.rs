@@ -1,5 +1,6 @@
 mod channel_resolver;
 mod errors;
+mod flight_decoder;
 mod generated;
 mod metrics_proto;
 mod observability;

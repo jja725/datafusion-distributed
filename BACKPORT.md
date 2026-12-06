@@ -25,12 +25,22 @@ The changes are:
   splittable batches could fail a finite transport cap. The default remains
   unlimited. This setting is an approximate chunk target; indivisible rows and
   dictionaries are still subject to the separate transport limits.
+- Admit decoded Flight buffers before calling Arrow IPC readers and retain
+  their memory reservation until the last Arrow buffer owner is released.
+  Compressed output sizes and dictionary concatenation have a separate working
+  allowance. LZ4 expansion is validated before Arrow's growable decoder runs.
+  Existing dictionary values keep their original reservation through later
+  batches, replacement and delta updates. Clones, slices and nested/null buffers
+  preserve their backing's reservation after the stream ends or is cancelled.
 
 No task wire fields, plan codecs, dependency versions or default connection
-budget change. Reservations cover encoded messages in receive queues, ending
-when a message is decoded or discarded. They do not account for decoded Arrow
-arrays, HTTP/2 buffers or total process RSS. A connection budget remains a soft
-flow-control threshold; the task memory pool supplies the admission limit.
+budget change. Decoding adds a direct dependency edge to the already resolved
+`lz4_flex` 0.13.1. Encoded receive-queue reservations remain alive through decode
+and release separately from decoded backing so retained results do not hold the
+queue's progress gate. A connection budget remains a soft flow-control threshold;
+the task memory pool supplies the admission limit. Codec workspace, schema and
+transport metadata, HTTP/2 buffers and total process RSS are not fully accounted
+for by these reservations.
 
 The Lance Context integration exercises the actual TCP/gRPC path in
 `crates/lance-context-query/tests/worker_lifecycle/network_memory.rs`:
@@ -47,6 +57,14 @@ cargo test -p lance-context-query --test worker_lifecycle
 uncompressed, LZ4 and Zstd output under a 4 KiB chunk target / 8 KiB server cap,
 plus explicit indivisible-value failure and subsequent worker reuse. The three
 chunking cases fail against parent `95b2e41f11b8223501064c79483d4701310be911`.
+
+`worker_lifecycle/flight_decode.rs` and `flight_decode_frames.rs` exercise decoded
+admission, compressed/uncompressed backing ownership, dictionary replacement and
+deltas, nested arrays, cancellation and malformed IPC messages through the
+public gRPC client. The initial compression-budget and surviving-slice cases
+fail against `c5a313651fc9a9daa893d7449172637fb6055001`. The lazy-receiver cases
+check both that live results retain their charge and that dropping results
+releases memory while the execution plan remains alive.
 
 These regressions are functional validation, not a throughput or separate-node
 benchmark. Use a compatible upstream release only after verifying that it

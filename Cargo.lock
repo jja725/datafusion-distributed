@@ -2127,6 +2127,7 @@ dependencies = [
  "hyper-util",
  "insta",
  "itertools 0.14.0",
+ "lz4_flex",
  "moka",
  "num-traits",
  "object_store",
