@@ -30,12 +30,12 @@ use prost::Message;
 use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Status};
@@ -121,6 +121,10 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         let mem_available_notify = Arc::new(Notify::new());
         let mem_available_notify_for_task = Arc::clone(&mem_available_notify);
 
+        // What the gate below needs to tell a stuck connection from a slow one.
+        let progress = Arc::new(GateProgress::default());
+        let progress_for_task = Arc::clone(&progress);
+
         let first_poll_notify = Arc::new(Notify::new());
         let first_poll_notify_for_task = Arc::clone(&first_poll_notify);
 
@@ -164,6 +168,7 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 Err(err) => return fanout(&per_partition_tx, err),
             };
 
+            let mut gate = ConnectionGate::default();
             loop {
                 // Backpressure gate. Per-partition channels are unbounded, so we cap
                 // total in-flight buffered bytes here by pausing the gRPC pull when
@@ -171,14 +176,30 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 // the way back to the worker. Abandoned queues must release their bytes
                 // and wake this gate so they cannot strand active sibling partitions.
                 // We always allow a message through when reservation == 0 to avoid
-                // livelock if a single message is larger than the budget.
-                while memory_reservation.size() >= buffer_budget_bytes {
+                // livelock if a single message is larger than the budget. A partition
+                // waiting on a stuck connection reads past the budget; see
+                // `ConnectionGate`.
+                let within_budget = loop {
+                    let next = gate.next(
+                        memory_reservation.size(),
+                        buffer_budget_bytes,
+                        progress_for_task.waiting.load(Ordering::Acquire),
+                        progress_for_task.released.load(Ordering::Acquire),
+                        Instant::now(),
+                    );
+                    let stuck_at = match next {
+                        GateDecision::Read { within_budget } => break within_budget,
+                        GateDecision::Wait { stuck_at } => stuck_at,
+                    };
+                    let deadline =
+                        tokio::time::Instant::from_std(stuck_at.unwrap_or_else(Instant::now));
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return,
                         _ = mem_available_notify_for_task.notified() => {}
+                        _ = tokio::time::sleep_until(deadline), if stuck_at.is_some() => {}
                     }
-                }
+                };
 
                 // Check for cancellation while waiting for the next message.
                 let flight_data = tokio::select! {
@@ -254,6 +275,8 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                     reservation: Arc::clone(&memory_reservation),
                     size,
                     notify: Arc::clone(&mem_available_notify_for_task),
+                    progress: Arc::clone(&progress_for_task),
+                    within_budget,
                 };
                 if o_tx.send(Ok((flight_data, reservation))).is_err() {
                     // The receiver for this partition was dropped (e.g. a hash join partition
@@ -274,9 +297,15 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
             let cancel_token = cancel_token.clone();
 
             let first_poll_notify = Arc::clone(&first_poll_notify);
+            let receiver = PartitionReceiver {
+                receiver: partition_receiver,
+                progress: Arc::clone(&progress),
+                notify: Arc::clone(&mem_available_notify),
+                waiting: false,
+            };
             let stream = async move {
                 first_poll_notify.notify_one();
-                UnboundedReceiverStream::new(partition_receiver)
+                receiver
             }
             .flatten_stream();
 
@@ -334,18 +363,158 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
 
 type WorkerMsg = Result<(FlightData, FlightReservation), Status>;
 
+/// How long a connection may stay stuck before a partition waiting on it reads
+/// past its budget (see [ConnectionGate]).
+const STUCK_AFTER: Duration = Duration::from_millis(50);
+
+/// Decides when the reader of one connection pulls its next message.
+///
+/// Per-partition queues are unbounded so that one partition's backlog cannot
+/// block its siblings; the budget pauses the shared stream instead. A consumer
+/// that reads its partitions in a data-dependent order (a sort-preserving merge,
+/// a sort-merge join) can wait for one partition while every queued byte belongs
+/// to partitions it does not read yet. The message it needs is behind them in
+/// the stream, so a paused stream would wait forever.
+///
+/// A full budget is therefore stuck when no message admitted within the budget
+/// has been released for [STUCK_AFTER]. While it is stuck and some live
+/// partition reader waits with nothing queued for it, the reader pulls past the
+/// budget. Releasing a message pulled that way is not progress: a merge that
+/// consumes only those still leaves the budget full of messages it does not
+/// read. Every message is still admitted against the task's memory pool, so a
+/// consumer that never catches up fails with the pool's typed resource error
+/// instead of waiting without end, while a slow consumer that keeps draining
+/// its queue keeps the budget. DataFusion's own repartition channels go further
+/// and keep sending whenever any live channel is empty.
+#[derive(Debug, Default)]
+struct ConnectionGate {
+    /// When the budget was found full, with how many budgeted messages had been
+    /// released by then.
+    full_since: Option<(Instant, u64)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum GateDecision {
+    /// Pull the next message; `within_budget` is false when it is pulled past
+    /// the budget of a stuck connection.
+    Read { within_budget: bool },
+    /// Wait for a release or a newly waiting partition, or until `stuck_at`.
+    Wait { stuck_at: Option<Instant> },
+}
+
+impl ConnectionGate {
+    /// `queued` bytes are reserved for messages not yet consumed, `waiting`
+    /// partition readers wait with nothing queued for them, and `released`
+    /// counts the budgeted messages released so far.
+    fn next(
+        &mut self,
+        queued: usize,
+        budget: usize,
+        waiting: usize,
+        released: u64,
+        now: Instant,
+    ) -> GateDecision {
+        if queued == 0 || queued < budget {
+            self.full_since = None;
+            return GateDecision::Read {
+                within_budget: true,
+            };
+        }
+        let since = match self.full_since {
+            Some((since, at)) if at == released => since,
+            _ => {
+                self.full_since = Some((now, released));
+                now
+            }
+        };
+        if waiting == 0 {
+            return GateDecision::Wait { stuck_at: None };
+        }
+        let stuck_at = since + STUCK_AFTER;
+        if now >= stuck_at {
+            GateDecision::Read {
+                within_budget: false,
+            }
+        } else {
+            GateDecision::Wait {
+                stuck_at: Some(stuck_at),
+            }
+        }
+    }
+}
+
+/// What one connection's gate knows of its partition readers.
+#[derive(Default)]
+struct GateProgress {
+    /// Live partition readers that were polled with nothing queued for them
+    /// and have not received a message since.
+    waiting: AtomicUsize,
+    /// Messages admitted within the budget and released since (consumed,
+    /// dropped with their receiver, or refused).
+    released: AtomicU64,
+}
+
 /// Release queued bytes on consumption, receiver cancellation, or a failed send.
 /// Waking the shared reader is necessary even when no consumer polls this partition again.
 struct FlightReservation {
     reservation: Arc<MemoryReservation>,
     size: usize,
     notify: Arc<Notify>,
+    progress: Arc<GateProgress>,
+    /// Whether the message was admitted within the connection's budget.
+    within_budget: bool,
 }
 
 impl Drop for FlightReservation {
     fn drop(&mut self) {
         self.reservation.shrink(self.size);
+        if self.within_budget {
+            self.progress.released.fetch_add(1, Ordering::AcqRel);
+        }
         self.notify.notify_one();
+    }
+}
+
+/// One partition's queue of a connection. It counts itself among the
+/// connection's waiting readers while it is polled with nothing queued, and
+/// wakes the connection's gate when it starts waiting.
+struct PartitionReceiver {
+    receiver: UnboundedReceiver<WorkerMsg>,
+    progress: Arc<GateProgress>,
+    notify: Arc<Notify>,
+    waiting: bool,
+}
+
+impl Stream for PartitionReceiver {
+    type Item = WorkerMsg;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<WorkerMsg>> {
+        let this = &mut *self;
+        match this.receiver.poll_recv(cx) {
+            Poll::Pending => {
+                if !this.waiting {
+                    this.waiting = true;
+                    this.progress.waiting.fetch_add(1, Ordering::AcqRel);
+                    this.notify.notify_one();
+                }
+                Poll::Pending
+            }
+            ready => {
+                if this.waiting {
+                    this.waiting = false;
+                    this.progress.waiting.fetch_sub(1, Ordering::AcqRel);
+                }
+                ready
+            }
+        }
+    }
+}
+
+impl Drop for PartitionReceiver {
+    fn drop(&mut self) {
+        if self.waiting {
+            self.progress.waiting.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -741,8 +910,129 @@ impl<O, F: Future<Output = O>> Future for ElapsedComputeFuture<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
     use futures::StreamExt;
     use futures::stream::unfold;
+
+    const PAST_BUDGET: GateDecision = GateDecision::Read {
+        within_budget: false,
+    };
+    const WITHIN_BUDGET: GateDecision = GateDecision::Read {
+        within_budget: true,
+    };
+
+    #[test]
+    fn a_full_connection_waits_while_no_partition_waits() {
+        let mut gate = ConnectionGate::default();
+        let start = Instant::now();
+        assert_eq!(gate.next(0, 0, 0, 0, start), WITHIN_BUDGET);
+        assert_eq!(gate.next(7, 8, 0, 0, start), WITHIN_BUDGET);
+        for elapsed in [Duration::ZERO, STUCK_AFTER, STUCK_AFTER * 10] {
+            assert_eq!(
+                gate.next(8, 8, 0, 0, start + elapsed),
+                GateDecision::Wait { stuck_at: None }
+            );
+        }
+    }
+
+    #[test]
+    fn a_waiting_partition_reads_past_a_stuck_budget() {
+        let mut gate = ConnectionGate::default();
+        let start = Instant::now();
+        let stuck_at = start + STUCK_AFTER;
+        let wait = GateDecision::Wait {
+            stuck_at: Some(stuck_at),
+        };
+        assert_eq!(gate.next(8, 8, 1, 0, start), wait);
+        assert_eq!(gate.next(8, 8, 1, 0, start + STUCK_AFTER / 2), wait);
+        assert_eq!(gate.next(8, 8, 1, 0, stuck_at), PAST_BUDGET);
+        assert_eq!(gate.next(64, 8, 1, 0, stuck_at), PAST_BUDGET);
+        // Once nothing waits the budget holds again, but consuming only what
+        // was read past it leaves the connection stuck for the next wait.
+        assert_eq!(
+            gate.next(64, 8, 0, 0, stuck_at),
+            GateDecision::Wait { stuck_at: None }
+        );
+        assert_eq!(gate.next(32, 8, 1, 0, stuck_at + STUCK_AFTER), PAST_BUDGET);
+    }
+
+    #[test]
+    fn releasing_budgeted_messages_restarts_the_wait() {
+        let mut gate = ConnectionGate::default();
+        let start = Instant::now();
+        assert_eq!(
+            gate.next(8, 8, 1, 0, start),
+            GateDecision::Wait {
+                stuck_at: Some(start + STUCK_AFTER)
+            }
+        );
+        let released_at = start + STUCK_AFTER * 3 / 4;
+        let restarted = GateDecision::Wait {
+            stuck_at: Some(released_at + STUCK_AFTER),
+        };
+        assert_eq!(gate.next(9, 8, 1, 1, released_at), restarted);
+        assert_eq!(gate.next(9, 8, 1, 1, start + STUCK_AFTER), restarted);
+        // Draining below the budget reads within it and forgets the stall.
+        assert_eq!(gate.next(7, 8, 1, 1, start + STUCK_AFTER), WITHIN_BUDGET);
+        let full_again = start + STUCK_AFTER * 2;
+        assert_eq!(
+            gate.next(8, 8, 1, 1, full_again),
+            GateDecision::Wait {
+                stuck_at: Some(full_again + STUCK_AFTER)
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn partition_readers_report_waits_and_budgeted_releases() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let queued = Arc::new(MemoryConsumer::new("test").register(&pool));
+        let progress = Arc::new(GateProgress::default());
+        let notify = Arc::new(Notify::new());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut receiver = PartitionReceiver {
+            receiver: rx,
+            progress: Arc::clone(&progress),
+            notify: Arc::clone(&notify),
+            waiting: false,
+        };
+        let waiting = || progress.waiting.load(Ordering::Acquire);
+        let released = || progress.released.load(Ordering::Acquire);
+
+        assert!(receiver.next().now_or_never().is_none());
+        assert_eq!(waiting(), 1);
+        assert!(
+            notify.notified().now_or_never().is_some(),
+            "a reader that starts waiting wakes the gate"
+        );
+        assert!(receiver.next().now_or_never().is_none());
+        assert_eq!(waiting(), 1, "a reader waits once until it receives");
+
+        for within_budget in [false, true] {
+            queued.grow(16);
+            let reservation = FlightReservation {
+                reservation: Arc::clone(&queued),
+                size: 16,
+                notify: Arc::clone(&notify),
+                progress: Arc::clone(&progress),
+                within_budget,
+            };
+            tx.send(Ok((FlightData::default(), reservation))).unwrap();
+        }
+        let (_, past_budget) = receiver.next().await.unwrap().unwrap();
+        assert_eq!(waiting(), 0);
+        drop(past_budget);
+        assert_eq!((queued.size(), released()), (16, 0));
+        let (_, budgeted) = receiver.next().await.unwrap().unwrap();
+        drop(budgeted);
+        assert_eq!((queued.size(), released()), (0, 1));
+
+        assert!(receiver.next().now_or_never().is_none());
+        assert_eq!(waiting(), 1);
+        drop(receiver);
+        assert_eq!(waiting(), 0, "a dropped reader no longer waits");
+        drop(tx);
+    }
 
     #[tokio::test]
     async fn elapsed_compute_future() {

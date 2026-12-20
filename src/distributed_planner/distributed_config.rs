@@ -57,7 +57,12 @@ extensions_options! {
         /// head-of-line blocking between sibling partitions), so backpressure is enforced
         /// globally per [WorkerConnection] using this budget. A single message larger than this
         /// budget will still be admitted (otherwise we would livelock), so the actual peak per
-        /// connection is `worker_connection_buffer_budget_bytes + max_message_size`.
+        /// connection is `worker_connection_buffer_budget_bytes + max_message_size` while its
+        /// consumers keep draining it. When a partition reader waits while no message admitted
+        /// within the budget has been consumed for 50 ms (a sort-preserving merge waiting for a
+        /// partition whose data is queued behind partitions it does not read yet), the connection
+        /// reads past the budget until that partition receives data, so such consumers cannot
+        /// deadlock. Those messages are still admitted against the task's memory pool.
         pub worker_connection_buffer_budget_bytes: usize, default = 64 * 1024 * 1024
         /// Calculates the task count of the different stages at execution time, based on runtime
         /// information collected by sampling at the head of the stages.

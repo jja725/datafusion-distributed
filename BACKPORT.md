@@ -103,3 +103,29 @@ EOF and counts allocation requests during the first data poll with a 64 KiB
 chunk target. It excludes input construction and other threads. This check is
 not a peak-RSS measurement or a complete bound on dictionary compaction, IPC or
 compression workspace, unused capacity or transport allocations.
+
+A waiting partition reads past a stuck connection budget. A consumer that reads
+its partitions in a data-dependent order, such as a sort-preserving merge, can
+wait for one partition while the connection's budget is full of messages for
+partitions it does not read yet. The message it needs is behind them in the
+shared stream, so the gate paused that stream forever. The gate now treats a
+full budget as stuck when no message admitted within the budget has been
+released for 50 ms; while it is stuck and some live partition reader waits with
+nothing queued for it, the reader pulls past the budget. Releasing a message
+pulled that way is not progress, so a merge that drains one partition at a time
+is not delayed per message. Every message is still admitted against the task's
+memory pool, a connection whose readers do not wait still pauses at the budget,
+and a consumer that keeps draining its queue keeps it. DataFusion's own
+repartition channels go further and keep sending while any live channel is
+empty.
+
+`tests/connection_budget_progress.rs` runs a distributed `GROUP BY ... ORDER BY`
+whose merge reads two partitions per connection, under a one-byte budget with
+four-row worker batches. It hangs until its 60 s timeout against
+`0885279beabebce3cecc6bcc0d93fbf17362a3ae` and completes with this change.
+Unit tests in `protocol/grpc/worker_client.rs` cover the gate's decisions,
+reader waits and which releases count as progress. The Lance Context
+integration covers ordered limits, joins waiting for build inputs and the
+lazy-partition contract over TCP/gRPC (`tests/pool_progress`,
+`tests/worker_lifecycle/network_memory.rs`). No task wire fields, plan codecs,
+dependency versions or default budgets change.
