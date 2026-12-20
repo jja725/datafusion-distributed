@@ -20,6 +20,7 @@ use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::{DataFusionError, HashMap, HashSet, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use prost::Message;
 
 use super::errors::map_flight_to_datafusion_error;
 
@@ -138,6 +139,43 @@ impl FlightDecoder {
             other => Err(invalid(format!("unexpected message type {other:?}"))),
         }
     }
+}
+
+/// The size `data` would have had without body compression: its encoded size,
+/// with every compressed buffer counted at the length it decodes to. A buffer
+/// that Arrow stored uncompressed because compressing did not shrink it counts
+/// without its 8-byte length prefix. Messages that compress no buffers, and
+/// messages the decoder refuses, count at their encoded size.
+pub(super) fn uncompressed_len(data: &FlightData) -> usize {
+    let encoded = data.encoded_len();
+    match compressed_buffers(data) {
+        Some((stored, decoded)) => encoded.saturating_sub(stored).saturating_add(decoded),
+        None => encoded,
+    }
+}
+
+/// The bytes the compressed buffers of `data` take in its body, and the bytes
+/// they decode to; `None` when the message compresses nothing or is invalid.
+fn compressed_buffers(data: &FlightData) -> Option<(usize, usize)> {
+    let message = arrow_ipc::root_as_message(&data.data_header).ok()?;
+    let batch = match message.header_type() {
+        MessageHeader::RecordBatch => message.header_as_record_batch()?,
+        MessageHeader::DictionaryBatch => message.header_as_dictionary_batch()?.data()?,
+        _ => return None,
+    };
+    batch.compression()?;
+    let mut stored = 0_usize;
+    let mut decoded = 0_usize;
+    for buffer in batch.buffers()? {
+        let bytes = ipc_buffer(buffer, &data.data_body).ok()?;
+        if bytes.is_empty() {
+            continue;
+        }
+        let length = decoded_length(bytes).ok()?.unwrap_or(bytes.len() - 8);
+        stored = stored.checked_add(bytes.len())?;
+        decoded = decoded.checked_add(length)?;
+    }
+    Some((stored, decoded))
 }
 
 fn invalid(message: impl std::fmt::Display) -> DataFusionError {
@@ -361,4 +399,144 @@ fn retain(
         .nulls(nulls)
         .child_data(children)
         .build()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_flight::SchemaAsIpc;
+    use arrow_ipc::writer::{
+        CompressionContext, DictionaryTracker, IpcDataGenerator, IpcWriteOptions,
+    };
+    use datafusion::arrow::array::{DictionaryArray, Int32Array, Int64Array, StringArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Int32Type};
+
+    /// The messages that send `batch` with `compression`: its dictionaries,
+    /// then the batch.
+    fn messages(batch: &RecordBatch, compression: Option<CompressionType>) -> Vec<FlightData> {
+        let options = IpcWriteOptions::default()
+            .try_with_compression(compression)
+            .unwrap();
+        let generator = IpcDataGenerator::default();
+        let mut tracker = DictionaryTracker::new(false);
+        // The schema message assigns the dictionary IDs the batches use.
+        generator.schema_to_bytes_with_dictionary_tracker(&batch.schema(), &mut tracker, &options);
+        let (dictionaries, data) = generator
+            .encode(
+                batch,
+                &mut tracker,
+                &options,
+                &mut CompressionContext::default(),
+            )
+            .unwrap();
+        dictionaries
+            .into_iter()
+            .chain([data])
+            .map(FlightData::from)
+            .collect()
+    }
+
+    fn integers(values: impl IntoIterator<Item = i64>) -> RecordBatch {
+        let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+        RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(Int64Array::from_iter_values(values))],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn uncompressed_messages_count_at_their_encoded_size() {
+        let batch = integers(0..4096);
+        let [data] = messages(&batch, None).try_into().unwrap();
+        assert_eq!(uncompressed_len(&data), data.encoded_len());
+        let schema = FlightData::from(SchemaAsIpc::new(
+            &batch.schema(),
+            &IpcWriteOptions::default(),
+        ));
+        assert_eq!(uncompressed_len(&schema), schema.encoded_len());
+        // The decoder refuses what cannot be parsed; it counts as sent.
+        let garbage = FlightData {
+            data_header: Bytes::from_static(b"not a message"),
+            ..Default::default()
+        };
+        assert_eq!(uncompressed_len(&garbage), garbage.encoded_len());
+    }
+
+    #[test]
+    fn compressed_buffers_count_at_their_decoded_length() {
+        // 4096 small integers: 32 KiB of values that compress well.
+        let batch = integers((0..4096).map(|value| value % 7));
+        let [plain] = messages(&batch, None).try_into().unwrap();
+        for codec in [CompressionType::LZ4_FRAME, CompressionType::ZSTD] {
+            let [data] = messages(&batch, Some(codec)).try_into().unwrap();
+            assert!(data.encoded_len() < plain.encoded_len() / 4, "{codec:?}");
+            let uncompressed = uncompressed_len(&data);
+            // The values buffer counts at its 32 KiB. The headers and the
+            // padding of the bodies differ, so the sizes are close, not equal.
+            assert!(uncompressed >= 32 * 1024, "{codec:?}: {uncompressed}");
+            assert!(
+                uncompressed.abs_diff(plain.encoded_len()) < 256,
+                "{codec:?}: {uncompressed} vs {}",
+                plain.encoded_len()
+            );
+        }
+    }
+
+    #[test]
+    fn buffers_stored_uncompressed_count_without_their_prefix() {
+        // Arrow stores a buffer that compressing would not shrink as is,
+        // after a -1 length prefix: here the values, and the validity bitmap
+        // Arrow writes in full for a column without nulls.
+        let values: Vec<i64> = (0..64_u64)
+            .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) as i64)
+            .collect();
+        let batch = integers(values);
+        let [data] = messages(&batch, Some(CompressionType::LZ4_FRAME))
+            .try_into()
+            .unwrap();
+        let message = arrow_ipc::root_as_message(&data.data_header).unwrap();
+        let record = message.header_as_record_batch().unwrap();
+        let stored_raw = record
+            .buffers()
+            .unwrap()
+            .iter()
+            .filter_map(|buffer| {
+                let bytes = ipc_buffer(buffer, &data.data_body).unwrap();
+                (!bytes.is_empty() && decoded_length(bytes).unwrap().is_none()).then_some(())
+            })
+            .count();
+        assert_eq!(
+            stored_raw, 2,
+            "the validity and values buffers are stored as is"
+        );
+        assert_eq!(uncompressed_len(&data), data.encoded_len() - 2 * 8);
+    }
+
+    #[test]
+    fn dictionary_batches_count_their_values_decoded() {
+        let keys = Int32Array::from_iter_values((0..2048).map(|key| key % 4));
+        let values = StringArray::from(vec!["alpha"; 4]);
+        let array = DictionaryArray::<Int32Type>::try_new(keys, Arc::new(values)).unwrap();
+        let schema = Schema::new(vec![Field::new(
+            "d",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            false,
+        )]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(array)]).unwrap();
+        let plain = messages(&batch, None);
+        let compressed = messages(&batch, Some(CompressionType::ZSTD));
+        assert_eq!(plain.len(), 2, "a dictionary batch, then the record batch");
+        for (plain, compressed) in plain.iter().zip(&compressed) {
+            let uncompressed = uncompressed_len(compressed);
+            assert!(
+                uncompressed.abs_diff(plain.encoded_len()) < 256,
+                "{uncompressed} vs {}",
+                plain.encoded_len()
+            );
+        }
+        // The keys compress: 8 KiB of them count at their decoded size.
+        assert!(compressed[1].encoded_len() < 2048);
+        assert!(uncompressed_len(&compressed[1]) >= 8 * 1024);
+    }
 }

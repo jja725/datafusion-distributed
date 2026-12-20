@@ -1,7 +1,9 @@
 use super::build_flight_data_stream;
+use crate::worker::FlightSendMetrics;
 use arrow_flight::decode::FlightRecordBatchStream;
 use datafusion::arrow::array::{Array, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::ipc::CompressionType;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{FutureExt, StreamExt};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -75,7 +77,8 @@ fn first_flight_chunk_does_not_encode_the_complete_input_batch() {
     )
     .unwrap();
     let input = RecordBatchStreamAdapter::new(schema, futures::stream::iter([Ok(batch)]));
-    let mut encoded = build_flight_data_stream(Box::pin(input), None, TARGET).unwrap();
+    let mut encoded =
+        build_flight_data_stream(Box::pin(input), None, TARGET, &Default::default()).unwrap();
     let schema = encoded.next().now_or_never().unwrap().unwrap().unwrap();
     let (first, allocated) =
         allocations(|| encoded.next().now_or_never().unwrap().unwrap().unwrap());
@@ -110,5 +113,42 @@ fn first_flight_chunk_does_not_encode_the_complete_input_batch() {
     assert!(
         allocated < 8 * TARGET,
         "encoded the full input before yielding: {allocated} bytes"
+    );
+}
+
+/// Polling the encoder counts as encoding, except the time its input takes to
+/// produce the batches.
+#[test]
+fn encode_time_excludes_the_time_the_input_takes() {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from_iter_values(0..1 << 16))],
+    )
+    .unwrap();
+    let pause = std::time::Duration::from_millis(30);
+    let slow = futures::stream::iter([Ok(batch)]).map(move |batch| {
+        std::thread::sleep(pause);
+        batch
+    });
+    let input = RecordBatchStreamAdapter::new(schema, slow);
+    let metrics = FlightSendMetrics::default();
+    let encoded = build_flight_data_stream(
+        Box::pin(input),
+        Some(CompressionType::ZSTD),
+        usize::MAX,
+        &metrics,
+    )
+    .unwrap();
+    let messages = futures::executor::block_on(encoded.collect::<Vec<_>>());
+    assert!(messages.iter().all(Result::is_ok));
+    let (total, input) = (metrics.encode_total.value(), metrics.encode_input.value());
+    assert!(
+        input >= pause.as_nanos() as usize,
+        "{input} ns in the input"
+    );
+    assert!(
+        total > input,
+        "{total} ns encoding, {input} ns in the input"
     );
 }

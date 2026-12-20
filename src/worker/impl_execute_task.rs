@@ -1,4 +1,5 @@
 use crate::ExecuteTaskRequest;
+use crate::worker::task_data::TaskDataMetrics;
 use crate::worker::worker_service::{TaskDataEntries, Worker};
 use datafusion::common::exec_datafusion_err;
 use datafusion::common::{Result, exec_err};
@@ -27,6 +28,21 @@ impl Worker {
         task_data_entries: Arc<TaskDataEntries>,
         request: ExecuteTaskRequest,
     ) -> Result<(Vec<SendableRecordBatchStream>, Arc<TaskContext>)> {
+        let (streams, task_ctx, _) =
+            Self::execute_task_with_metrics(task_data_entries, request).await?;
+        Ok((streams, task_ctx))
+    }
+
+    /// [`Self::execute_task_static`], also returning the metrics of the task the
+    /// streams belong to.
+    pub(crate) async fn execute_task_with_metrics(
+        task_data_entries: Arc<TaskDataEntries>,
+        request: ExecuteTaskRequest,
+    ) -> Result<(
+        Vec<SendableRecordBatchStream>,
+        Arc<TaskContext>,
+        Arc<TaskDataMetrics>,
+    )> {
         let entry = task_data_entries
             .get_with(request.task_key, async { Default::default() })
             .await;
@@ -61,6 +77,6 @@ impl Worker {
 
             streams.push(Box::pin(RecordBatchStreamAdapter::new(stream_schema, stream)) as _);
         }
-        Ok((streams, task_ctx))
+        Ok((streams, task_ctx, task_data.task_data_metrics))
     }
 }

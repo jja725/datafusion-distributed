@@ -1,6 +1,6 @@
 use super::channel_resolver::BoxCloneSyncChannel;
 use super::errors::{datafusion_error_to_tonic_status, map_status_to_datafusion_error};
-use super::flight_decoder::FlightDecoder;
+use super::flight_decoder::{FlightDecoder, uncompressed_len};
 use super::generated::worker as pb;
 use super::metrics_proto::metrics_set_proto_to_df;
 use crate::common::{on_drop_stream, serialize_uuid};
@@ -87,7 +87,17 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         let max_mem_used = MetricBuilder::new(&metrics).global_gauge("max_mem_used");
         // Track the total encoded size of all recieved messages.
         let bytes_transferred = MetricBuilder::new(&metrics).bytes_counter("bytes_transferred");
+        // The same messages' size without body compression.
+        let bytes_uncompressed = MetricBuilder::new(&metrics).bytes_counter("bytes_uncompressed");
         let msg_count = MetricBuilder::new(&metrics).global_counter("msg_count");
+        // Time spent decoding received messages, decompressing them included.
+        let decode_time = named_time(&metrics, "decode_time");
+        // Time from requesting the task's partitions to their first message (or
+        // their end), time waiting for each later message, and time the
+        // connection paused because its budget was full.
+        let receive_start_time = named_time(&metrics, "receive_start_time");
+        let receive_wait_time = named_time(&metrics, "receive_wait_time");
+        let receive_paused_time = named_time(&metrics, "receive_paused_time");
         // Track end-to-end network latency distribution for messages that actually arrive.
         let mut latency_metrics = NetworkLatencyMetrics::new(&metrics);
         // Track the total CPU time spent in polling messages over the network + decoding them.
@@ -163,6 +173,9 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 Extensions::default(),
                 request_for_task,
             );
+            // Records when dropped: at the first message, the end of the
+            // stream or an early return.
+            let mut starting = Some(receive_start_time.timer());
             let mut interleaved_stream = match self_clone.execute_task(request).await {
                 Ok(v) => v.into_inner(),
                 Err(err) => return fanout(&per_partition_tx, err),
@@ -193,6 +206,7 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                     };
                     let deadline =
                         tokio::time::Instant::from_std(stuck_at.unwrap_or_else(Instant::now));
+                    let _paused = receive_paused_time.timer();
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return,
@@ -202,6 +216,7 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 };
 
                 // Check for cancellation while waiting for the next message.
+                let waiting = starting.is_none().then(|| receive_wait_time.timer());
                 let flight_data = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return,
@@ -213,6 +228,8 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                         }
                     }
                 };
+                drop(starting.take());
+                drop(waiting);
 
                 // Earliest time at which the msg was received.
                 let msg_received_time = SystemTime::now();
@@ -252,6 +269,7 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 let size = flight_data.encoded_len();
                 msg_count.add(1);
                 bytes_transferred.add_bytes(size);
+                bytes_uncompressed.add_bytes(uncompressed_len(&flight_data));
                 // Abandoned receivers need no allocation. Refuse a live receiver's
                 // message if either its query or node memory pool is exhausted.
                 if o_tx.is_closed() {
@@ -311,18 +329,21 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
 
             let decoder = FlightDecoder::new(Arc::clone(ctx.memory_pool()));
             let stream = futures::stream::try_unfold(
-                (stream.boxed(), decoder, task),
-                |(mut stream, mut decoder, task)| async move {
+                (stream.boxed(), decoder, task, decode_time.clone()),
+                |(mut stream, mut decoder, task, decode_time)| async move {
                     while let Some(message) = stream.next().await {
                         let (data, reservation) =
                             message.map_err(map_status_to_datafusion_error)?;
-                        let batch = decoder.decode(data)?;
+                        let batch = {
+                            let _decoding = decode_time.timer();
+                            decoder.decode(data)?
+                        };
                         // Decoding holds the queue charge until all reads of the
                         // encoded payload finish. Returned buffers own a separate
                         // charge, so retaining results cannot block the queue gate.
                         drop(reservation);
                         if let Some(batch) = batch {
-                            return Ok(Some((batch, (stream, decoder, task))));
+                            return Ok(Some((batch, (stream, decoder, task, decode_time))));
                         }
                     }
                     Ok(None)
@@ -362,6 +383,16 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
 }
 
 type WorkerMsg = Result<(FlightData, FlightReservation), Status>;
+
+/// A time metric of `metrics` named `name`, not specific to a partition.
+fn named_time(metrics: &ExecutionPlanMetricsSet, name: &'static str) -> Time {
+    let time = Time::new();
+    MetricBuilder::new(metrics).build(MetricValue::Time {
+        name: Cow::Borrowed(name),
+        time: time.clone(),
+    });
+    time
+}
 
 /// How long a connection may stay stuck before a partition waiting on it reads
 /// past its budget (see [ConnectionGate]).
@@ -803,7 +834,7 @@ trait ElapsedComputeFutureExt: Future + Sized {
     fn with_elapsed_compute(self, elapsed_compute: Time) -> ElapsedComputeFuture<Self>;
 }
 
-trait ElapsedComputeStreamExt: Stream + Sized {
+pub(super) trait ElapsedComputeStreamExt: Stream + Sized {
     fn with_elapsed_compute(self, elapsed_compute: Time) -> ElapsedComputeStream<Self>;
 }
 
@@ -828,7 +859,7 @@ impl<O, S: Stream<Item = O>> ElapsedComputeStreamExt for S {
 }
 
 #[pin_project(PinnedDrop)]
-struct ElapsedComputeStream<T> {
+pub(super) struct ElapsedComputeStream<T> {
     #[pin]
     inner: T,
     curr: Duration,

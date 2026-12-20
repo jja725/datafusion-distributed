@@ -1,4 +1,5 @@
 use super::errors::datafusion_error_to_tonic_status;
+use crate::worker::FlightSendMetrics;
 use arrow_flight::FlightData;
 use arrow_flight::error::FlightError;
 use bytes::Bytes;
@@ -16,10 +17,14 @@ use tokio_stream::wrappers::ReceiverStream;
 /// Encoded messages require admission before enqueueing and retain their charge through
 /// yielded Bytes clones and slices. Encoder workspace and tonic output buffers have
 /// separate lifetimes. Dropping the consumer cancels blocked producers.
+///
+/// `metrics` counts the bytes of the messages queued for the consumer, and the time
+/// messages waited for admission and for room in the queue.
 pub(crate) fn spawn_select_all<T>(
     inner: Vec<T>,
     pool: Arc<dyn MemoryPool>,
     queue_size: usize,
+    metrics: FlightSendMetrics,
 ) -> impl Stream<Item = Result<FlightData, FlightError>>
 where
     T: Stream<Item = Result<FlightData, FlightError>> + Send + Unpin + 'static,
@@ -35,6 +40,7 @@ where
         let (in_tx, in_rx) = tokio::sync::mpsc::channel(queue_size);
         in_rxs.push(ReceiverStream::new(in_rx));
         let memory = Arc::clone(&memory);
+        let metrics = metrics.clone();
 
         tasks.push(SpawnedTask::spawn(async move {
             loop {
@@ -57,11 +63,14 @@ where
                             released.as_mut().enable();
                             match memory.reserve(data.encoded_len()) {
                                 Ok(Some(charge)) => break Ok(charge),
-                                Ok(None) => tokio::select! {
-                                    biased;
-                                    _ = in_tx.closed() => return,
-                                    _ = released => {}
-                                },
+                                Ok(None) => {
+                                    let _waiting = metrics.send_wait.timer();
+                                    tokio::select! {
+                                        biased;
+                                        _ = in_tx.closed() => return,
+                                        _ = released => {}
+                                    }
+                                }
                                 Err(error) => break Err(error),
                             }
                         };
@@ -70,9 +79,15 @@ where
                     Err(error) => Err(error),
                 };
                 let failed = msg.is_err();
-                if in_tx.send(msg).await.is_err() || failed {
+                let bytes = msg.as_ref().map_or(0, |data| data.encoded_len());
+                let sent = {
+                    let _waiting = metrics.send_wait.timer();
+                    in_tx.send(msg).await
+                };
+                if sent.is_err() || failed {
                     return;
                 };
+                metrics.bytes_sent.add_bytes(bytes);
             }
         }))
     }
@@ -154,6 +169,7 @@ fn retain(mut data: FlightData, charge: Arc<FlightCharge>) -> FlightData {
 mod tests {
     use super::spawn_select_all;
     use crate::protocol::grpc::errors::map_flight_to_datafusion_error;
+    use crate::worker::FlightSendMetrics;
     use arrow_flight::FlightData;
     use arrow_flight::error::FlightError;
     use bytes::Bytes;
@@ -175,6 +191,7 @@ mod tests {
             })])],
             Arc::clone(&pool),
             1,
+            Default::default(),
         );
         let result = stream.next().await.unwrap();
         let error = result.expect_err("Flight sender admitted a message above its memory limit");
@@ -196,6 +213,7 @@ mod tests {
             })])],
             Arc::clone(&pool),
             1,
+            Default::default(),
         );
         let data = stream.next().await.unwrap().unwrap();
         let retained = data.data_body.slice(1..2);
@@ -223,6 +241,7 @@ mod tests {
             ],
             Arc::clone(&pool),
             5,
+            Default::default(),
         );
         wait_reserved(&pool, total).await;
         let mut consumed = 0;
@@ -249,6 +268,7 @@ mod tests {
                 .collect(),
             Arc::clone(&pool),
             1,
+            Default::default(),
         );
         let mut received = 0;
         while let Some(data) =
@@ -277,7 +297,7 @@ mod tests {
             let _ = &notice;
             Ok(message(1024))
         }));
-        let mut stream = spawn_select_all(vec![source], Arc::clone(&pool), 1);
+        let mut stream = spawn_select_all(vec![source], Arc::clone(&pool), 1, Default::default());
         let first = stream.next().await.unwrap().unwrap();
         let retained = first.data_body.slice(1..2);
         drop(first);
@@ -296,6 +316,37 @@ mod tests {
         assert_eq!(pool.reserved(), message(1024).encoded_len());
         drop(retained);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Every message the consumer receives counts as sent, and a producer that
+    /// waits for memory or for room in the queue counts the wait.
+    #[tokio::test]
+    async fn sent_bytes_and_send_waits_are_counted() -> Result<(), Box<dyn Error>> {
+        // One message fits: each waits until the consumer drops the previous one.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2048));
+        let metrics = FlightSendMetrics::default();
+        let mut stream = spawn_select_all(
+            vec![futures::stream::iter((0..3).map(|_| Ok(message(1024))))],
+            Arc::clone(&pool),
+            1,
+            metrics.clone(),
+        );
+        let hold = std::time::Duration::from_millis(20);
+        let mut delivered = 0;
+        while let Some(data) = stream.next().await {
+            let data = data?;
+            delivered += data.encoded_len();
+            tokio::time::sleep(hold).await;
+            drop(data);
+        }
+        assert_eq!(delivered, 3 * message(1024).encoded_len());
+        assert_eq!(metrics.bytes_sent.value(), delivered);
+        assert!(
+            metrics.send_wait.value() >= hold.as_nanos() as usize,
+            "{} ns waited",
+            metrics.send_wait.value()
+        );
+        Ok(())
     }
 
     struct DropNotice(Option<tokio::sync::oneshot::Sender<()>>);

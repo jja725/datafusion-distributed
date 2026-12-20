@@ -2,10 +2,12 @@ use super::errors::{datafusion_error_to_tonic_status, map_status_to_datafusion_e
 use super::generated::worker as pb;
 use super::metrics_proto::df_metrics_set_to_proto;
 use super::spawn_select_all::spawn_select_all;
+use super::worker_client::ElapsedComputeStreamExt;
 
 use crate::common::{deserialize_uuid, now_ns};
 use crate::protocol::ProducerHeadSpec;
 use crate::protocol::grpc::{ObservabilityServiceImpl, ObservabilityServiceServer};
+use crate::worker::FlightSendMetrics;
 use crate::{
     CoordinatorToWorkerMsg, DistributedConfig, ExecuteTaskRequest, LoadInfo, SetPlanRequest,
     TaskKey, TaskMetrics, WorkUnitBatch, WorkUnitFeedDeclaration, WorkUnitMsg, Worker,
@@ -13,7 +15,7 @@ use crate::{
 };
 
 use arrow_flight::FlightData;
-use arrow_flight::encode::{DictionaryHandling, FlightDataEncoder, FlightDataEncoderBuilder};
+use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use async_trait::async_trait;
@@ -23,7 +25,7 @@ use datafusion::arrow::ipc::writer::IpcWriteOptions;
 use datafusion::common::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use prost::Message;
 use std::sync::Arc;
 use tonic::{Request, Response, Status, Streaming};
@@ -125,10 +127,11 @@ impl pb::worker_service_server::WorkerService for Worker {
         let request = decode_execute_task_request(body).await?;
         let partition_range = request.target_partition_start..request.target_partition_end;
 
-        let (arrow_streams, task_ctx) = self
-            .execute_task(request)
-            .await
-            .map_err(datafusion_error_to_tonic_status)?;
+        let (arrow_streams, task_ctx, task_metrics) =
+            Self::execute_task_with_metrics(Arc::clone(&self.task_data_entries), request)
+                .await
+                .map_err(datafusion_error_to_tonic_status)?;
+        let send_metrics = task_metrics.flight.clone();
 
         let d_cfg = DistributedConfig::from_config_options(task_ctx.session_config().options())
             .map_err(datafusion_error_to_tonic_status)?;
@@ -147,6 +150,7 @@ impl pb::worker_service_server::WorkerService for Worker {
                 arrow_stream,
                 compression,
                 self.max_message_size.unwrap_or(usize::MAX),
+                &send_metrics,
             )?
             .map(move |msg| {
                 // For each FlightData produced by this stream, mark it with the appropriate
@@ -166,7 +170,12 @@ impl pb::worker_service_server::WorkerService for Worker {
         // Merge all the per-partition streams into one. Each message in the stream is marked with
         // the original partition, so they can be reconstructed at the other side of the boundary.
         let memory_pool = Arc::clone(&task_ctx.runtime_env().memory_pool);
-        let stream = spawn_select_all(flight_streams, memory_pool, RECORD_BATCH_BUFFER_SIZE);
+        let stream = spawn_select_all(
+            flight_streams,
+            memory_pool,
+            RECORD_BATCH_BUFFER_SIZE,
+            send_metrics,
+        );
 
         Ok(Response::new(Box::pin(stream.map_err(|err| match err {
             FlightError::Tonic(status) => *status,
@@ -349,18 +358,25 @@ fn missing(field: &'static str) -> impl FnOnce() -> Status {
     move || Status::invalid_argument(format!("Missing field '{field}'"))
 }
 
+/// Encode `stream`'s batches as Flight messages. Polling the encoder counts in
+/// `metrics.encode_total`, and polling `stream` for the batches in
+/// `metrics.encode_input`, so their difference is the time spent encoding.
 fn build_flight_data_stream(
     stream: SendableRecordBatchStream,
     compression_type: Option<CompressionType>,
     max_message_size: usize,
-) -> datafusion::common::Result<FlightDataEncoder, Status> {
+    metrics: &FlightSendMetrics,
+) -> datafusion::common::Result<impl Stream<Item = Result<FlightData, FlightError>> + use<>, Status>
+{
+    let schema = stream.schema();
+    let stream = stream.with_elapsed_compute(metrics.encode_input.clone());
     let stream = FlightDataEncoderBuilder::new()
         .with_options(
             IpcWriteOptions::default()
                 .try_with_compression(compression_type)
                 .map_err(|err| Status::internal(err.to_string()))?,
         )
-        .with_schema(stream.schema())
+        .with_schema(schema)
         // This tells the encoder to send dictionaries across the wire as-is.
         // The alternative (`DictionaryHandling::Hydrate`) would expand the dictionaries
         // into their value types, which can potentially blow up the size of the data transfer.
@@ -380,7 +396,7 @@ fn build_flight_data_stream(
                 .flat_map(move |batch| chunk_batch_for_flight(batch, max_message_size))
                 .map_err(|err| FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(err)))),
         );
-    Ok(stream)
+    Ok(stream.with_elapsed_compute(metrics.encode_total.clone()))
 }
 
 /// Apply Arrow's approximate chunk sizing without collecting the slices or

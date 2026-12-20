@@ -16,9 +16,9 @@ mod tests {
         row_generator_desired_task_count_handler, row_generator_scale_up_leaf_node_handler,
     };
     use datafusion_distributed::{
-        DefaultSessionBuilder, DistributedExt, DistributedLeafExec, DistributedMetricsFormat,
-        NetworkCoalesceExec, NetworkShuffleExec, WorkerQueryContext, display_plan_ascii,
-        rewrite_distributed_plan_with_metrics,
+        DefaultSessionBuilder, DistributedExec, DistributedExt, DistributedLeafExec,
+        DistributedMetricsFormat, NetworkCoalesceExec, NetworkShuffleExec, WorkerQueryContext,
+        display_plan_ascii, rewrite_distributed_plan_with_metrics,
     };
     use futures::TryStreamExt;
     use std::sync::Arc;
@@ -194,6 +194,31 @@ mod tests {
         let value = node_metrics::<NetworkShuffleExec>(&d_physical, "network_latency_count", 1);
         assert!(value > 0);
 
+        // What receiving cost: the received bytes without compression, decoding,
+        // and the waits for the first and every later message. Pauses for a
+        // full budget are reported even when there were none.
+        for name in [
+            "bytes_uncompressed",
+            "decode_time",
+            "receive_start_time",
+            "receive_wait_time",
+        ] {
+            node_metrics::<NetworkCoalesceExec>(&d_physical, name, 1);
+            node_metrics::<NetworkShuffleExec>(&d_physical, name, 1);
+        }
+        for name in ["bytes_uncompressed", "receive_paused_time"] {
+            assert!(
+                has_metric::<NetworkCoalesceExec>(&d_physical, name)
+                    && has_metric::<NetworkShuffleExec>(&d_physical, name),
+                "{name} is missing"
+            );
+        }
+        // Compression only shrinks what is sent.
+        assert!(
+            node_metrics::<NetworkShuffleExec>(&d_physical, "bytes_uncompressed", 1)
+                >= node_metrics::<NetworkShuffleExec>(&d_physical, "bytes_transferred", 1) / 2
+        );
+
         Ok(())
     }
 
@@ -214,6 +239,53 @@ mod tests {
         assert_contains!(&display, "plan_added_at");
         assert_contains!(&display, "plan_executed_at");
         assert_contains!(&display, "plan_finished_at");
+        assert_contains!(&display, "bytes_sent");
+        assert_contains!(&display, "encode_time");
+        assert_contains!(&display, "send_wait_time");
+
+        Ok(())
+    }
+
+    /// Every task reports what sending its partitions over Arrow Flight cost, and the
+    /// coordinator lists those metrics by task.
+    #[tokio::test]
+    async fn test_task_level_flight_metrics() -> Result<(), Box<dyn std::error::Error>> {
+        let (d_ctx, _guard, _) = start_localhost_context(3, DefaultSessionBuilder).await;
+
+        let query =
+            r#"SELECT count(*), "RainToday" FROM weather GROUP BY "RainToday" ORDER BY count(*)"#;
+
+        let s_ctx = SessionContext::default();
+        let (_, d_physical) = execute(&s_ctx, &d_ctx, query).await?;
+        let exec = d_physical
+            .downcast_ref::<DistributedExec>()
+            .expect("a distributed plan");
+        exec.wait_for_metrics().await;
+        let tasks = exec.task_metrics();
+        assert!(!tasks.is_empty());
+        let total = |name: &str| {
+            let mut sum = 0;
+            for (key, metrics) in &tasks {
+                let values: Vec<usize> = metrics
+                    .iter()
+                    .filter(|metric| metric.value().name() == name)
+                    .map(|metric| metric.value().as_usize())
+                    .collect();
+                assert_eq!(values.len(), 1, "{key:?}: {name}");
+                sum += values[0];
+            }
+            sum
+        };
+        assert!(total("bytes_sent") > 100);
+        assert!(total("encode_time") > 0);
+        total("send_wait_time");
+        let keys: Vec<_> = tasks
+            .iter()
+            .map(|(key, _)| (key.stage_id, key.task_number))
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
 
         Ok(())
     }
@@ -423,6 +495,26 @@ mod tests {
             .await?;
 
         Ok((s_physical, d_physical))
+    }
+
+    /// Whether some node of type `T` reports a metric named `metric_name`, of any value.
+    fn has_metric<T: ExecutionPlan + 'static>(
+        plan: &Arc<dyn ExecutionPlan>,
+        metric_name: &str,
+    ) -> bool {
+        let mut found = false;
+        plan.apply(|plan| {
+            if plan.name() == T::static_name()
+                && let Some(metrics) = plan.metrics()
+            {
+                found |= metrics
+                    .iter()
+                    .any(|metric| metric.value().name() == metric_name);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        found
     }
 
     fn node_metrics<T: ExecutionPlan + 'static>(

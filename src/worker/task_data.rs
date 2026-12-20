@@ -2,11 +2,11 @@ use crate::common::OnceLockResult;
 use crate::common::now_ns;
 use crate::distributed_planner::ProducerHead;
 use crate::protocol::ProducerHeadSpec;
-use crate::{MaxLatencyMetric, TaskMetrics};
+use crate::{BytesCounterMetric, MaxLatencyMetric, TaskMetrics};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::metrics::{Metric, MetricValue, MetricsSet};
+use datafusion::physical_plan::metrics::{Metric, MetricValue, MetricsSet, Time};
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,9 +33,28 @@ pub struct TaskData {
 pub(crate) const PLAN_ADDED_AT_METRIC: &str = "plan_added_at";
 pub(crate) const PLAN_EXECUTED_AT_METRIC: &str = "plan_executed_at";
 pub(crate) const PLAN_FINISHED_AT_METRIC: &str = "plan_finished_at";
+pub(crate) const BYTES_SENT_METRIC: &str = "bytes_sent";
+pub(crate) const ENCODE_TIME_METRIC: &str = "encode_time";
+pub(crate) const SEND_WAIT_TIME_METRIC: &str = "send_wait_time";
+
+/// What sending a task's partitions over Arrow Flight cost, over every request
+/// for them. Clones share the same counters.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FlightSendMetrics {
+    /// Encoded bytes of the messages handed to the network.
+    pub(crate) bytes_sent: BytesCounterMetric,
+    /// Time spent producing encoded messages, including the time the task's
+    /// plan took to produce the batches in them.
+    pub(crate) encode_total: Time,
+    /// The part of `encode_total` that the task's plan took.
+    pub(crate) encode_input: Time,
+    /// Time encoded messages waited for memory before they were queued, and
+    /// for room in the queue.
+    pub(crate) send_wait: Time,
+}
 
 #[derive(Debug)]
-pub(super) struct TaskDataMetrics {
+pub(crate) struct TaskDataMetrics {
     pub(super) query_start_time_ns: usize,
     /// When the plan was set by the coordinator.
     pub(super) plan_added_at: MaxLatencyMetric,
@@ -43,6 +62,9 @@ pub(super) struct TaskDataMetrics {
     pub(super) plan_executed_at: MaxLatencyMetric,
     /// When the execution stream finished.
     pub(super) plan_finished_at: MaxLatencyMetric,
+    /// Sending the task's partitions over Arrow Flight. Partitions that a
+    /// consumer on the same worker reads directly do not count.
+    pub(crate) flight: FlightSendMetrics,
 }
 
 impl TaskDataMetrics {
@@ -56,6 +78,7 @@ impl TaskDataMetrics {
             plan_added_at,
             plan_finished_at: MaxLatencyMetric::default(),
             plan_executed_at: MaxLatencyMetric::default(),
+            flight: FlightSendMetrics::default(),
         }
     }
 
@@ -87,9 +110,33 @@ impl TaskDataMetrics {
             PLAN_FINISHED_AT_METRIC,
             &self.plan_finished_at,
         ));
+        let flight = &self.flight;
+        metrics_set.push(BytesCounterMetric::new_metric(
+            BYTES_SENT_METRIC,
+            flight.bytes_sent.value(),
+        ));
+        // Polling an encoder also polls the plan for the batches it encodes.
+        let encode = flight
+            .encode_total
+            .value()
+            .saturating_sub(flight.encode_input.value());
+        metrics_set.push(time_metric(ENCODE_TIME_METRIC, encode));
+        metrics_set.push(time_metric(SEND_WAIT_TIME_METRIC, flight.send_wait.value()));
 
         metrics_set
     }
+}
+
+fn time_metric(name: &'static str, nanos: usize) -> Arc<Metric> {
+    let time = Time::new();
+    time.add_duration(Duration::from_nanos(nanos as u64));
+    Arc::new(Metric::new(
+        MetricValue::Time {
+            name: Cow::Borrowed(name),
+            time,
+        },
+        None,
+    ))
 }
 
 fn max_latency_metric(name: &'static str, value: &MaxLatencyMetric) -> Arc<Metric> {

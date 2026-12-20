@@ -110,6 +110,25 @@ impl DistributedExec {
             .await;
     }
 
+    /// The metrics workers reported for whole tasks rather than for one of their plan
+    /// nodes, by task in stage and task order: when the task's plan arrived and ran, and
+    /// what sending its partitions over Arrow Flight cost (`bytes_sent`, `encode_time`,
+    /// `send_wait_time`). Tasks whose metrics have not arrived are missing, and
+    /// without metrics collection there are none; see [`Self::wait_for_metrics`].
+    pub fn task_metrics(&self) -> Vec<(TaskKey, MetricsSet)> {
+        let Some(store) = &self.metrics_store else {
+            return Vec::new();
+        };
+        let mut tasks: Vec<_> = store
+            .rx
+            .borrow()
+            .iter()
+            .map(|(key, metrics)| (*key, metrics.task_metrics.clone()))
+            .collect();
+        tasks.sort_by_key(|(key, _)| (key.stage_id, key.task_number));
+        tasks
+    }
+
     /// Returns the plan which is lazily prepared on `execute()` and actually gets executed.
     /// It is updated on every call to `execute()`. Returns an error if `.execute()` has not been
     /// called.
@@ -240,5 +259,63 @@ impl ExecutionPlan for DistributedExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TaskMetrics;
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::metrics::{Count, Metric, MetricValue};
+    use uuid::Uuid;
+
+    fn task_metrics(count: usize) -> TaskMetrics {
+        let value = Count::new();
+        value.add(count);
+        let mut metrics = MetricsSet::new();
+        metrics.push(Arc::new(Metric::new(
+            MetricValue::Count {
+                name: "tasks".into(),
+                count: value,
+            },
+            None,
+        )));
+        TaskMetrics {
+            pre_order_plan_metrics: Vec::new(),
+            task_metrics: metrics,
+        }
+    }
+
+    #[test]
+    fn task_metrics_are_listed_by_stage_and_task() {
+        let plan = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let without = DistributedExec::new(plan.clone());
+        assert!(without.task_metrics().is_empty());
+
+        let exec = DistributedExec::new(plan).with_metrics_collection(true);
+        assert!(exec.task_metrics().is_empty());
+        let query_id = Uuid::new_v4();
+        let key = |stage_id, task_number| TaskKey {
+            query_id,
+            stage_id,
+            task_number,
+        };
+        let store = exec.metrics_store.as_ref().unwrap();
+        for (stage, task) in [(2, 1), (1, 0), (2, 0)] {
+            store.insert(key(stage, task), task_metrics(10 * stage + task));
+        }
+        let listed: Vec<_> = exec
+            .task_metrics()
+            .into_iter()
+            .map(|(key, metrics)| {
+                (
+                    (key.stage_id, key.task_number),
+                    metrics.sum_by_name("tasks").unwrap().as_usize(),
+                )
+            })
+            .collect();
+        assert_eq!(listed, [((1, 0), 10), ((2, 0), 20), ((2, 1), 21)]);
     }
 }

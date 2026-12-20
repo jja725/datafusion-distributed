@@ -129,3 +129,28 @@ integration covers ordered limits, joins waiting for build inputs and the
 lazy-partition contract over TCP/gRPC (`tests/pool_progress`,
 `tests/worker_lifecycle/network_memory.rs`). No task wire fields, plan codecs,
 dependency versions or default budgets change.
+
+Exchange metrics for codec comparisons. Each network boundary also reports, for
+the messages it received: `bytes_uncompressed` (their size with every compressed
+body buffer counted at its decoded length; a buffer Arrow stored uncompressed
+counts without its 8-byte prefix), `decode_time` (decoding, decompression
+included), `receive_start_time` (from requesting a task's partitions to their
+first message or end), `receive_wait_time` (waiting for each later message) and
+`receive_paused_time` (pauses for a full connection budget). Each task reports,
+with its other task-level metrics, what sending its partitions over Arrow Flight
+cost over every request for them: `bytes_sent` (encoded messages queued for the
+network), `encode_time` (polling the Flight encoders minus the time the task's
+plan took to produce their batches: dictionary and view compaction, chunking,
+IPC encoding and compression) and `send_wait_time` (waiting for sender memory
+admission and for room in the stream's queue). Partitions that a consumer on the
+same worker reads directly report none of these. `DistributedExec::task_metrics`
+lists the task-level metrics the coordinator received, by task.
+
+Times are sums over the connections and partition streams of a boundary or
+task, not wall time. Measuring a message adds one IPC header parse on the
+receiver and a few clock reads on both sides. Unit tests cover the uncompressed
+size of plain, LZ4, Zstandard, raw-stored and dictionary messages, sender byte
+and wait counts, encode time without the input's time and the task listing;
+`tests/metrics_collection.rs` checks every new metric over localhost workers.
+No task wire fields, plan codecs, dependency versions or defaults change; the
+new metrics travel in the existing metric messages.
