@@ -19,7 +19,9 @@ use tokio_stream::wrappers::ReceiverStream;
 /// separate lifetimes. Dropping the consumer cancels blocked producers.
 ///
 /// `metrics` counts the bytes of the messages queued for the consumer, and the time
-/// messages waited for admission and for room in the queue.
+/// messages waited for admission and for room in the queue. The producers stop when
+/// its senders are told to, once the task's query ends; a message queued by then was
+/// counted.
 pub(crate) fn spawn_select_all<T>(
     inner: Vec<T>,
     pool: Arc<dyn MemoryPool>,
@@ -41,13 +43,17 @@ where
         in_rxs.push(ReceiverStream::new(in_rx));
         let memory = Arc::clone(&memory);
         let metrics = metrics.clone();
+        // Running from now on, so a producer stopped before it first runs is waited for.
+        let running = metrics.senders.start();
 
         tasks.push(SpawnedTask::spawn(async move {
+            let _running = running;
             loop {
                 // Capture the closed() event as soon as possible. We don't want to do
                 // extra work if we know nobody is going to listen to it.
                 let msg = tokio::select! {
                     biased;
+                    _ = metrics.senders.stopped() => return,
                     _ = in_tx.closed() => return,
                     msg = t.next() => msg
                 };
@@ -67,6 +73,7 @@ where
                                     let _waiting = metrics.send_wait.timer();
                                     tokio::select! {
                                         biased;
+                                        _ = metrics.senders.stopped() => return,
                                         _ = in_tx.closed() => return,
                                         _ = released => {}
                                     }
@@ -82,7 +89,11 @@ where
                 let bytes = msg.as_ref().map_or(0, |data| data.encoded_len());
                 let sent = {
                     let _waiting = metrics.send_wait.timer();
-                    in_tx.send(msg).await
+                    tokio::select! {
+                        biased;
+                        _ = metrics.senders.stopped() => return,
+                        sent = in_tx.send(msg) => sent,
+                    }
                 };
                 if sent.is_err() || failed {
                     return;

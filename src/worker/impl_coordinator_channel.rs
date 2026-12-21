@@ -20,6 +20,7 @@ use futures::stream::{BoxStream, FuturesUnordered};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use http::HeaderMap;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::Sender;
 
@@ -134,13 +135,20 @@ impl Worker {
         // 3. In StageCoordinator::send_plan_task(), `end_stream_notifier` fires and the
         //    coordinator->worker channel is gracefully ended.
         // 4. The coordinator->worker channel EOS is received by this same function, ending the
-        //    while loop inside this `tokio::spawn` below.
-        // 5. The metrics are send back in the worker->coordinator channel, and then that channel
-        //    is closed.
+        //    loop inside this `tokio::spawn` below.
+        // 5. The task's partition senders stop, the metrics are sent back in the
+        //    worker->coordinator channel, and then that channel is closed.
         #[allow(clippy::disallowed_methods)]
         tokio::spawn(async move {
             let mut stream = stream.map_ok(set_work_unit_received_time);
-            while let Some(Ok(msg)) = stream.next().await {
+            // Whether the coordinator ended the channel, as it does once the query ends,
+            // rather than the channel failing.
+            let query_ended = loop {
+                let msg = match stream.next().await {
+                    Some(Ok(msg)) => msg,
+                    Some(Err(_)) => break false,
+                    None => break true,
+                };
                 match msg {
                     CoordinatorToWorkerMsg::SetPlanRequest(_) => {
                         // SetPlanRequest should be the first already polled message in the stream,
@@ -176,8 +184,16 @@ impl Worker {
                         let _ = work_unit_senders.take();
                     }
                 }
-            }
+            };
 
+            // Nothing reads the task's partitions once its query has ended. Stop sending them
+            // before reporting the task's metrics, so the bytes it reports sent cover every
+            // message a consumer received, also one that stopped reading early (above a
+            // satisfied LIMIT, say) but still counts what arrives until it is dropped.
+            if query_ended {
+                let senders = &task_data.task_data_metrics.flight.senders;
+                senders.stop(SENDERS_STOP_TIMEOUT).await;
+            }
             let metrics_tx = task_data.metrics_tx.lock().unwrap().take();
             if let Some(Ok(plan)) = task_data.final_plan.get() {
                 let d_ctx = DistributedTaskContext {
@@ -233,6 +249,10 @@ impl Worker {
     }
 }
 
+/// How long a worker waits for the senders of a task whose query ended to stop before it
+/// reports the task's metrics anyway.
+const SENDERS_STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Collects metrics from the plan in pre-order traversal order and sends them via the
 /// coordinator channel oneshot.
 fn send_metrics_via_channel(
@@ -257,10 +277,16 @@ fn send_metrics_via_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::grpc::spawn_select_all;
+    use crate::worker::task_data::BYTES_SENT_METRIC;
     use crate::{SetPlanRequest, TaskKey};
+    use arrow_flight::FlightData;
+    use arrow_flight::error::FlightError;
     use datafusion::arrow::datatypes::Schema;
+    use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
     use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
     use datafusion_proto::bytes::physical_plan_to_bytes;
+    use prost::Message;
     use std::time::Duration;
     use tokio::sync::mpsc::channel;
     use tokio_stream::wrappers::ReceiverStream;
@@ -316,5 +342,94 @@ mod tests {
         })
         .await
         .expect("completed task retained its context without cache maintenance")
+    }
+
+    /// Once its coordinator ends the query, a task stops sending its partitions before it
+    /// reports its metrics, so they count every message a consumer of the task receives, also
+    /// one that stopped reading before the end, as a consumer above a satisfied LIMIT does.
+    #[tokio::test]
+    async fn a_finished_query_stops_sending_before_its_task_reports_metrics() -> Result<()> {
+        let worker = Worker::default();
+        let key = TaskKey {
+            query_id: Uuid::nil(),
+            stage_id: 0,
+            task_number: 0,
+        };
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(PlaceholderRowExec::new(Arc::new(Schema::empty())));
+        let request = SetPlanRequest {
+            task_key: key,
+            task_count: 1,
+            plan_proto: physical_plan_to_bytes(plan)?.to_vec(),
+            work_unit_feed_declarations: vec![],
+            target_worker_url: Url::parse("http://worker.test").unwrap(),
+            query_start_time_ns: 0,
+        };
+        let (control, incoming) = channel(1);
+        control
+            .send(Ok(CoordinatorToWorkerMsg::SetPlanRequest(request)))
+            .await
+            .unwrap();
+        let mut response = worker
+            .coordinator_channel(HeaderMap::new(), ReceiverStream::new(incoming).boxed())
+            .await?;
+        let task = worker
+            .task_data_entries
+            .get(&key)
+            .await
+            .unwrap()
+            .read(Duration::from_secs(5))
+            .await
+            .unwrap()
+            .unwrap();
+        // A task reports metrics once it has executed.
+        let _ = task.final_plan.set(Ok(Arc::clone(&task.base_plan)));
+
+        // A partition that never ends, of which its consumer reads one message.
+        let message = FlightData {
+            data_body: vec![7u8; 100].into(),
+            ..Default::default()
+        };
+        let partition =
+            futures::stream::repeat_with(move || Ok::<_, FlightError>(message.clone())).boxed();
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let mut partitions = spawn_select_all(
+            vec![partition],
+            pool,
+            1,
+            task.task_data_metrics.flight.clone(),
+        );
+        let mut received = partitions.next().await.unwrap().unwrap().encoded_len();
+        drop(task);
+
+        // The coordinator ends the query; the worker reports the task's metrics.
+        drop(control);
+        let reported = loop {
+            match response.next().await {
+                Some(Ok(WorkerToCoordinatorMsg::TaskMetrics(metrics))) => break metrics,
+                Some(Ok(_)) => continue,
+                _ => panic!("the coordinator channel ended without the task's metrics"),
+            }
+        };
+        let sent = reported
+            .task_metrics
+            .iter()
+            .find(|metric| metric.value().name() == BYTES_SENT_METRIC)
+            .map(|metric| metric.value().as_usize())
+            .expect("the task reports the bytes it sent");
+
+        // What its consumer still finds queued ends, and was counted as sent.
+        let drained = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(message) = partitions.next().await {
+                received += message.unwrap().encoded_len();
+            }
+        })
+        .await;
+        assert!(
+            drained.is_ok(),
+            "the task kept sending after it reported {sent} bytes sent: {received} received"
+        );
+        assert_eq!(received, sent);
+        Ok(())
     }
 }

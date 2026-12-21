@@ -10,6 +10,8 @@ mod worker_service;
 
 // TODO: this should not be exposed.
 pub(crate) use channel_resolver::DEFAULT_CHANNEL_RESOLVER_PER_RUNTIME;
+#[cfg(test)]
+pub(crate) use spawn_select_all::spawn_select_all;
 
 pub use channel_resolver::{BoxCloneSyncChannel, DefaultChannelResolver};
 pub use generated::worker::worker_service_client::WorkerServiceClient;

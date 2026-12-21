@@ -169,3 +169,20 @@ still inserts heads the same way. `tests/metrics_collection.rs`
 partial reduce and compares its scan's metrics with a single-node run's; it
 fails without this change. No planning, wire fields, plan codecs or defaults
 change; partial reduce stays off by default.
+
+A task stops sending its partitions once its query ends, before it reports its
+metrics. The coordinator ends a task's channel once the query's head stage has
+ended, and the worker reported the task's metrics right away, while the task's
+partition senders could still be sending to a consumer that had stopped reading
+early, as one above a satisfied `LIMIT` does. That consumer counted what still
+arrived until it was dropped, so the exchange metrics above could show a
+boundary receiving more bytes than its input stage's tasks reported sending.
+Now, when the coordinator ends the channel (not when the channel fails), the
+worker tells the task's senders to stop, waits up to a second for them to
+finish, and then reports the metrics, so the `bytes_sent` it reports covers
+every message a consumer received; partitions nobody reads any more also stop
+being produced. `worker/impl_coordinator_channel.rs`
+(`a_finished_query_stops_sending_before_its_task_reports_metrics`) reads one
+message of an endless partition, ends the query and compares what the consumer
+then receives with the bytes the task reported sent; it fails without this
+change. No wire fields, plan codecs, dependencies or defaults change.

@@ -9,8 +9,10 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::{Metric, MetricValue, MetricsSet, Time};
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug)]
 /// TaskData stores state for a single task being executed by this Endpoint. It may be shared
@@ -57,6 +59,8 @@ pub struct FlightSendMetrics {
     /// Time encoded messages waited for memory before they were queued, and
     /// for room in the queue.
     pub(crate) send_wait: Time,
+    /// The tasks sending the partitions, which stop once the task's query ends.
+    pub(crate) senders: FlightSenders,
 }
 
 impl FlightSendMetrics {
@@ -78,6 +82,67 @@ impl FlightSendMetrics {
     /// queued, and for room in the queue.
     pub fn send_wait_time_nanos(&self) -> usize {
         self.send_wait.value()
+    }
+}
+
+/// The tasks that send a worker task's partitions over Arrow Flight, for every
+/// request for them. Once the task's query ends they stop, and the task reports
+/// its metrics after they have, so that what they counted as sent covers every
+/// message a consumer of the task received, also a consumer that stopped
+/// reading before the end. Clones share the same senders.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FlightSenders(Arc<FlightSendersState>);
+
+#[derive(Debug, Default)]
+struct FlightSendersState {
+    stop: CancellationToken,
+    running: AtomicUsize,
+    idle: Notify,
+}
+
+/// A sender of [`FlightSenders`] that has not finished; dropping it marks it
+/// finished.
+pub(crate) struct RunningSender(Arc<FlightSendersState>);
+
+impl FlightSenders {
+    /// Counts a sender as running until the returned guard is dropped.
+    pub(crate) fn start(&self) -> RunningSender {
+        self.0.running.fetch_add(1, Ordering::SeqCst);
+        RunningSender(Arc::clone(&self.0))
+    }
+
+    /// Completes once the senders must stop.
+    pub(crate) async fn stopped(&self) {
+        self.0.stop.cancelled().await
+    }
+
+    /// Tells every sender to stop, also one that starts later, and waits up to
+    /// `timeout` for the running ones to finish.
+    pub(crate) async fn stop(&self, timeout: Duration) {
+        self.0.stop.cancel();
+        let finished = async {
+            loop {
+                let idle = self.0.idle.notified();
+                tokio::pin!(idle);
+                // Registered before the count is read, so the last sender's wake-up
+                // cannot be missed.
+                idle.as_mut().enable();
+                if self.0.running.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                idle.await;
+            }
+        };
+        // A sender still running past the timeout may send what the metrics miss.
+        let _ = tokio::time::timeout(timeout, finished).await;
+    }
+}
+
+impl Drop for RunningSender {
+    fn drop(&mut self) {
+        if self.0.running.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
     }
 }
 
