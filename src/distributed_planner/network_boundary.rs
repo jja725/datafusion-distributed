@@ -8,6 +8,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::Result;
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::Partitioning;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::SessionConfig;
@@ -121,7 +122,18 @@ impl ProducerHead {
 
     /// Ensures the head of the provided plan complies with the passed [ProducerHead] definition. This
     /// can be called both during planning and lazily at runtime.
+    ///
+    /// A partial reduce that the planner put above a repartition head stays on top: a new
+    /// repartition head replaces the one below it, so that a worker runs the stage as planned.
     pub(crate) fn insert(self, input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+        if matches!(self, ProducerHead::RepartitionExec { .. })
+            && let Some(reduce) = input.downcast_ref::<AggregateExec>()
+            && *reduce.mode() == AggregateMode::PartialReduce
+            && reduce.input().downcast_ref::<RepartitionExec>().is_some()
+        {
+            let head = self.insert(Arc::clone(reduce.input()))?;
+            return input.with_new_children(vec![head]);
+        }
         let input = if let Some(r_exec) = input.downcast_ref::<RepartitionExec>() {
             Arc::clone(r_exec.input())
         } else if let Some(b_exec) = input.downcast_ref::<BroadcastExec>() {

@@ -52,6 +52,40 @@ mod tests {
         Ok(())
     }
 
+    /// A stage headed by a partial reduce runs on its workers with the shape the coordinator
+    /// planned, so each operator's metrics land on that operator and not on the one below it.
+    #[test_case(DistributedMetricsFormat::Aggregated ; "aggregated_metrics")]
+    #[test_case(DistributedMetricsFormat::PerTask ; "per_task_metrics")]
+    #[tokio::test]
+    async fn test_metrics_collection_in_partial_reduce(
+        format: DistributedMetricsFormat,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut d_ctx, _guard, _) = start_localhost_context(3, DefaultSessionBuilder).await;
+        d_ctx.set_distributed_partial_reduce(true)?;
+
+        let query =
+            r#"SELECT count(*), "RainToday" FROM weather GROUP BY "RainToday" ORDER BY count(*)"#;
+
+        let s_ctx = SessionContext::default();
+        let (s_physical, mut d_physical) = execute(&s_ctx, &d_ctx, query).await?;
+        d_physical = rewrite_with_metrics(d_physical.clone(), format).await;
+        println!("{}", display_plan_ascii(s_physical.as_ref(), true));
+        println!("{}", display_plan_ascii(d_physical.as_ref(), true));
+        assert_contains!(
+            display_plan_ascii(d_physical.as_ref(), false),
+            "mode=PartialReduce"
+        );
+
+        assert_metrics_equal::<DataSourceExec, DistributedLeafExec>(
+            ["output_rows", "output_bytes"],
+            &s_physical,
+            &d_physical,
+            0,
+        );
+
+        Ok(())
+    }
+
     #[test_case(DistributedMetricsFormat::Aggregated ; "aggregated_metrics")]
     #[test_case(DistributedMetricsFormat::PerTask ; "per_task_metrics")]
     #[tokio::test]

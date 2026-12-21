@@ -154,3 +154,18 @@ and wait counts, encode time without the input's time and the task listing;
 `tests/metrics_collection.rs` checks every new metric over localhost workers.
 No task wire fields, plan codecs, dependency versions or defaults change; the
 new metrics travel in the existing metric messages.
+
+A stage headed by a partial reduce runs on its workers as planned. With
+`partial_reduce` on, the planner puts an `AggregateExec` in `PartialReduce` mode
+above a stage's hash `RepartitionExec` head. A worker inserting the head its
+consumer asks for (`ProducerHead::insert`) replaced only a `RepartitionExec` or
+`BroadcastExec` at the top, so it wrapped the partial reduce in a second
+repartition: rows were hashed twice, and the coordinator, which maps the
+metrics a worker reports onto its own plan by position, showed each operator of
+the stage with the metrics of the one above it. A repartition head now replaces
+the repartition below a partial reduce. Upstream main (`a2d8f8c3`, 2026-12-20)
+still inserts heads the same way. `tests/metrics_collection.rs`
+(`test_metrics_collection_in_partial_reduce`) runs a distributed `GROUP BY` with
+partial reduce and compares its scan's metrics with a single-node run's; it
+fails without this change. No planning, wire fields, plan codecs or defaults
+change; partial reduce stays off by default.
