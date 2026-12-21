@@ -8,7 +8,9 @@ use std::sync::Arc;
 pub struct WorkerPlanRewriteEvent<'a> {
     /// The worker-local plan. Each handler receives the plan returned by the previous handler.
     pub plan: Arc<dyn ExecutionPlan>,
-    /// The configuration of the worker session that will execute the plan.
+    /// The configuration of the worker session that will execute the plan. Its extensions
+    /// include the task's [`crate::FlightSendMetrics`], which count what sending the task's
+    /// partitions costs while it runs.
     pub session_config: &'a SessionConfig,
 }
 

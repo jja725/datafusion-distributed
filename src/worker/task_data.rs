@@ -39,8 +39,14 @@ pub(crate) const SEND_WAIT_TIME_METRIC: &str = "send_wait_time";
 
 /// What sending a task's partitions over Arrow Flight cost, over every request
 /// for them. Clones share the same counters.
+///
+/// A worker task's session config carries them as an extension, so code that
+/// sees the task's session, such as a
+/// [`crate::WorkerPlanRewriteHandler`], can read them while the task runs:
+/// `session_config.get_extension::<FlightSendMetrics>()`. The task reports the
+/// same counters to the coordinator when it ends.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct FlightSendMetrics {
+pub struct FlightSendMetrics {
     /// Encoded bytes of the messages handed to the network.
     pub(crate) bytes_sent: BytesCounterMetric,
     /// Time spent producing encoded messages, including the time the task's
@@ -51,6 +57,28 @@ pub(crate) struct FlightSendMetrics {
     /// Time encoded messages waited for memory before they were queued, and
     /// for room in the queue.
     pub(crate) send_wait: Time,
+}
+
+impl FlightSendMetrics {
+    /// Encoded bytes of the messages handed to the network so far.
+    pub fn bytes_sent(&self) -> usize {
+        self.bytes_sent.value()
+    }
+
+    /// Nanoseconds spent encoding messages so far, without the time the
+    /// task's plan took to produce the batches in them.
+    pub fn encode_time_nanos(&self) -> usize {
+        // Polling an encoder also polls the plan for the batches it encodes.
+        self.encode_total
+            .value()
+            .saturating_sub(self.encode_input.value())
+    }
+
+    /// Nanoseconds encoded messages waited so far for memory before they were
+    /// queued, and for room in the queue.
+    pub fn send_wait_time_nanos(&self) -> usize {
+        self.send_wait.value()
+    }
 }
 
 #[derive(Debug)]
@@ -68,7 +96,9 @@ pub(crate) struct TaskDataMetrics {
 }
 
 impl TaskDataMetrics {
-    pub(super) fn new(query_start_time_ns: usize) -> Self {
+    /// The task's metrics, counting what sending its partitions costs in
+    /// `flight`.
+    pub(super) fn new(query_start_time_ns: usize, flight: FlightSendMetrics) -> Self {
         let plan_added_at = MaxLatencyMetric::default();
         plan_added_at.add_duration(Duration::from_nanos(
             now_ns::<u64>().saturating_sub(query_start_time_ns as u64),
@@ -78,7 +108,7 @@ impl TaskDataMetrics {
             plan_added_at,
             plan_finished_at: MaxLatencyMetric::default(),
             plan_executed_at: MaxLatencyMetric::default(),
-            flight: FlightSendMetrics::default(),
+            flight,
         }
     }
 
@@ -113,15 +143,13 @@ impl TaskDataMetrics {
         let flight = &self.flight;
         metrics_set.push(BytesCounterMetric::new_metric(
             BYTES_SENT_METRIC,
-            flight.bytes_sent.value(),
+            flight.bytes_sent(),
         ));
-        // Polling an encoder also polls the plan for the batches it encodes.
-        let encode = flight
-            .encode_total
-            .value()
-            .saturating_sub(flight.encode_input.value());
-        metrics_set.push(time_metric(ENCODE_TIME_METRIC, encode));
-        metrics_set.push(time_metric(SEND_WAIT_TIME_METRIC, flight.send_wait.value()));
+        metrics_set.push(time_metric(ENCODE_TIME_METRIC, flight.encode_time_nanos()));
+        metrics_set.push(time_metric(
+            SEND_WAIT_TIME_METRIC,
+            flight.send_wait_time_nanos(),
+        ));
 
         metrics_set
     }

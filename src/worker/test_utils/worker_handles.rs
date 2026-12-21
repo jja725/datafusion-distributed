@@ -213,7 +213,7 @@ pub async fn register_plan_on_worker(
             base_plan: plan,
             final_plan: Default::default(),
             metrics_tx: Arc::new(std::sync::Mutex::new(Some(metrics_tx))),
-            task_data_metrics: Arc::new(TaskDataMetrics::new(0)),
+            task_data_metrics: Arc::new(TaskDataMetrics::new(0, Default::default())),
         }))
         .expect("failed to write to task data");
 }

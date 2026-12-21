@@ -17,11 +17,12 @@ mod tests {
     };
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedExec, DistributedExt, DistributedLeafExec,
-        DistributedMetricsFormat, NetworkCoalesceExec, NetworkShuffleExec, WorkerQueryContext,
+        DistributedMetricsFormat, FlightSendMetrics, NetworkCoalesceExec, NetworkShuffleExec,
+        WorkerPlanRewriteEvent, WorkerPlanRewriteEventResponse, WorkerQueryContext,
         display_plan_ascii, rewrite_distributed_plan_with_metrics,
     };
     use futures::TryStreamExt;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use test_case::test_case;
 
     #[test_case(DistributedMetricsFormat::Aggregated ; "aggregated_metrics")]
@@ -290,6 +291,44 @@ mod tests {
         Ok(())
     }
 
+    /// A worker task's session carries the counters of what sending its partitions costs,
+    /// which hold at least what the task reports when it ends.
+    #[tokio::test]
+    async fn test_task_flight_metrics_in_the_worker_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (d_ctx, _guard, _) =
+            start_localhost_context(3, build_state_keeping_flight_metrics).await;
+
+        let query =
+            r#"SELECT count(*), "RainToday" FROM weather GROUP BY "RainToday" ORDER BY count(*)"#;
+        let (_, d_physical) = execute(&SessionContext::default(), &d_ctx, query).await?;
+        let exec = d_physical
+            .downcast_ref::<DistributedExec>()
+            .expect("a distributed plan");
+        exec.wait_for_metrics().await;
+        let tasks = exec.task_metrics();
+        let reported = |name: &str| -> usize {
+            tasks
+                .iter()
+                .flat_map(|(_, metrics)| metrics.iter())
+                .filter(|metric| metric.value().name() == name)
+                .map(|metric| metric.value().as_usize())
+                .sum()
+        };
+        let kept = KEPT_FLIGHT_METRICS.lock().unwrap().clone();
+        let kept_sum = |value: fn(&FlightSendMetrics) -> usize| -> usize {
+            kept.iter().map(|flight| value(flight.as_ref())).sum()
+        };
+
+        assert_eq!(kept.len(), tasks.len());
+        assert!(kept_sum(FlightSendMetrics::bytes_sent) > 100);
+        assert!(kept_sum(FlightSendMetrics::bytes_sent) >= reported("bytes_sent"));
+        assert!(kept_sum(FlightSendMetrics::encode_time_nanos) >= reported("encode_time"));
+        assert!(kept_sum(FlightSendMetrics::send_wait_time_nanos) >= reported("send_wait_time"));
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_metric_collection_display_all_have_metrics()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -547,5 +586,22 @@ mod tests {
             "Sum of metric values is 0. Either the metric {metric_name} is not present or the test is too trivial"
         );
         summed
+    }
+
+    /// Every [`FlightSendMetrics`] the workers of
+    /// `test_task_flight_metrics_in_the_worker_session` found in a task's session.
+    static KEPT_FLIGHT_METRICS: Mutex<Vec<Arc<FlightSendMetrics>>> = Mutex::new(Vec::new());
+
+    /// A worker session whose plan rewrite handler keeps each task's [`FlightSendMetrics`].
+    async fn build_state_keeping_flight_metrics(ctx: WorkerQueryContext) -> Result<SessionState> {
+        Ok(ctx
+            .builder
+            .with_distributed_worker_plan_rewrite_handler(|event: WorkerPlanRewriteEvent<'_>| {
+                if let Some(flight) = event.session_config.get_extension::<FlightSendMetrics>() {
+                    KEPT_FLIGHT_METRICS.lock().unwrap().push(flight);
+                }
+                Ok(WorkerPlanRewriteEventResponse::new(event.plan))
+            })
+            .build())
     }
 }

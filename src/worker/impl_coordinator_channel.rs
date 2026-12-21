@@ -3,7 +3,7 @@ use crate::events::{WorkerPlanRewriteEvent, WorkerPlanRewriteHandlers};
 use crate::execution_plans::SamplerExec;
 use crate::work_unit_feed::{RemoteWorkUnitFeedRegistry, set_work_unit_received_time};
 use crate::worker::LocalWorkerContext;
-use crate::worker::task_data::TaskDataMetrics;
+use crate::worker::task_data::{FlightSendMetrics, TaskDataMetrics};
 use crate::{
     CoordinatorToWorkerMsg, DistributedCodec, DistributedConfig, DistributedExt,
     DistributedTaskContext, TaskData, TaskMetrics, Worker, WorkerQueryContext,
@@ -54,6 +54,8 @@ impl Worker {
         let mut load_info_rxs = vec![];
 
         let task_data = || async {
+            // What sending the task's partitions costs, readable from its session while it runs.
+            let flight = FlightSendMetrics::default();
             let mut cfg = SessionConfig::default()
                 .with_extension(Arc::new(remote_work_unit_feed_registry.receivers))
                 .with_extension(Arc::new(DistributedTaskContext {
@@ -64,6 +66,7 @@ impl Worker {
                     task_data_entries: Arc::clone(&self.task_data_entries),
                     self_url: request.target_worker_url,
                 }))
+                .with_extension(Arc::new(flight.clone()))
                 .with_distributed_option_extension_from_headers::<DistributedConfig>(&headers)?;
 
             let d_cfg = DistributedConfig::from_config_options(cfg.options())?;
@@ -104,7 +107,10 @@ impl Worker {
                     true => Arc::new(std::sync::Mutex::new(Some(metrics_tx))),
                     false => Arc::new(std::sync::Mutex::new(None)),
                 },
-                task_data_metrics: Arc::new(TaskDataMetrics::new(request.query_start_time_ns)),
+                task_data_metrics: Arc::new(TaskDataMetrics::new(
+                    request.query_start_time_ns,
+                    flight,
+                )),
             })
         };
 
